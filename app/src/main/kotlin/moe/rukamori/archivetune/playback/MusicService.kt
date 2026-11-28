@@ -4069,7 +4069,7 @@ class MusicService :
                 ?: -1
         var insertedNewSong = false
         database.withTransaction {
-            val latestSong = song(mediaId).first()
+            val latestSong = getSongById(mediaId)
             if (latestSong == null) {
                 insert(mediaMetadata.copy(duration = duration))
                 insertedNewSong = true
@@ -7051,7 +7051,7 @@ class MusicService :
             var insertedNewSong = false
             val eventId =
                 database.withTransaction {
-                    if (song(mediaId).first() == null && mediaMetadata != null) {
+                    if (getSongById(mediaId) == null && mediaMetadata != null) {
                         insert(mediaMetadata)
                         insertedNewSong = true
                     }
