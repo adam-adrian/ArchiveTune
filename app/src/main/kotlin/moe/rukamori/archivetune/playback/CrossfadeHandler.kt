@@ -7,6 +7,7 @@
 
 package moe.rukamori.archivetune.playback
 
+import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -15,11 +16,17 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.LoadingInfo
 import androidx.media3.exoplayer.PlayerMessage
 import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.source.MediaPeriod
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.TrackGroupArray
+import androidx.media3.exoplayer.source.WrappingMediaSource
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
+import androidx.media3.exoplayer.upstream.Allocator
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -27,6 +34,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import timber.log.Timber
+import java.util.concurrent.CopyOnWriteArraySet
 
 internal data class CrossfadePlan(
     val outgoingMediaId: String,
@@ -96,6 +104,207 @@ internal fun shouldBlockFadingOutgoing(
     isFadingOutgoingPlayer &&
         !targetMediaId.isNullOrEmpty() &&
         targetMediaId != fadingOutgoingMediaId
+
+internal fun shouldHoldPendingCrossfadeReservation(
+    durationMs: Long,
+    @Player.State playbackState: Int,
+): Boolean =
+    (durationMs == C.TIME_UNSET || durationMs <= 0L) &&
+        playbackState == Player.STATE_BUFFERING
+
+internal fun shouldAbortDeferredCrossfadeOnBuffering(
+    @Player.State playbackState: Int,
+    sawReadyMediaId: String?,
+    currentMediaId: String?,
+    hasDeferredPrepare: Boolean,
+): Boolean =
+    playbackState == Player.STATE_BUFFERING &&
+        !sawReadyMediaId.isNullOrEmpty() &&
+        sawReadyMediaId == currentMediaId &&
+        hasDeferredPrepare
+
+private fun defaultPlaybackDispatcher(): ((() -> Unit) -> Unit) {
+    val looper = Looper.myLooper() ?: return { action -> action() }
+    val handler = Handler(looper)
+    return { action ->
+        if (Looper.myLooper() === looper) {
+            action()
+        } else {
+            handler.post(action)
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+internal class CrossfadeDeferringMediaSourceFactory(
+    private val delegate: MediaSource.Factory,
+    private val shouldDeferPrepare: (mediaId: String?) -> Boolean,
+    private val registerDeferredPrepare: (() -> Unit) -> () -> Unit,
+    private val createPlaybackDispatcher: () -> ((() -> Unit) -> Unit) = ::defaultPlaybackDispatcher,
+) : MediaSource.Factory by delegate {
+    override fun setDrmSessionManagerProvider(
+        drmSessionManagerProvider: DrmSessionManagerProvider,
+    ): MediaSource.Factory {
+        delegate.setDrmSessionManagerProvider(drmSessionManagerProvider)
+        return this
+    }
+
+    override fun setLoadErrorHandlingPolicy(
+        loadErrorHandlingPolicy: LoadErrorHandlingPolicy,
+    ): MediaSource.Factory {
+        delegate.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+        return this
+    }
+
+    override fun createMediaSource(mediaItem: MediaItem): MediaSource =
+        CrossfadeDeferringMediaSource(
+            delegate = delegate.createMediaSource(mediaItem),
+            shouldDeferPrepare = shouldDeferPrepare,
+            registerDeferredPrepare = registerDeferredPrepare,
+            createPlaybackDispatcher = createPlaybackDispatcher,
+        )
+}
+
+@OptIn(UnstableApi::class)
+internal class CrossfadeDeferringMediaSource(
+    delegate: MediaSource,
+    private val shouldDeferPrepare: (mediaId: String?) -> Boolean,
+    private val registerDeferredPrepare: (() -> Unit) -> () -> Unit,
+    private val createPlaybackDispatcher: () -> ((() -> Unit) -> Unit) = ::defaultPlaybackDispatcher,
+) : WrappingMediaSource(delegate) {
+    override fun createPeriod(
+        id: MediaSource.MediaPeriodId,
+        allocator: Allocator,
+        startPositionUs: Long,
+    ): MediaPeriod =
+        CrossfadeDeferringMediaPeriod(
+            delegate = super.createPeriod(id, allocator, startPositionUs),
+            mediaId = mediaItem.mediaId,
+            shouldDeferPrepare = shouldDeferPrepare,
+            registerDeferredPrepare = registerDeferredPrepare,
+            createPlaybackDispatcher = createPlaybackDispatcher,
+        )
+
+    override fun releasePeriod(mediaPeriod: MediaPeriod) {
+        if (mediaPeriod is CrossfadeDeferringMediaPeriod) {
+            mediaPeriod.markReleased()
+            super.releasePeriod(mediaPeriod.delegate)
+        } else {
+            super.releasePeriod(mediaPeriod)
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+internal class CrossfadeDeferringMediaPeriod(
+    internal val delegate: MediaPeriod,
+    private val mediaId: String?,
+    private val shouldDeferPrepare: (mediaId: String?) -> Boolean,
+    private val registerDeferredPrepare: (() -> Unit) -> () -> Unit,
+    private val createPlaybackDispatcher: () -> ((() -> Unit) -> Unit) = ::defaultPlaybackDispatcher,
+) : MediaPeriod by delegate, MediaPeriod.Callback {
+    private var outerCallback: MediaPeriod.Callback? = null
+    private var pendingPositionUs: Long = 0L
+    private var delegatePrepareStarted = false
+    private var released = false
+    private var unregisterListener: (() -> Unit)? = null
+
+    override fun prepare(
+        callback: MediaPeriod.Callback,
+        positionUs: Long,
+    ) {
+        if (released) return
+        outerCallback = callback
+        pendingPositionUs = positionUs
+        if (!shouldDeferPrepare(mediaId)) {
+            startDelegatePrepare(positionUs)
+            return
+        }
+        val dispatch = createPlaybackDispatcher()
+        unregisterListener?.invoke()
+        unregisterListener = registerDeferredPrepare { dispatch(::tryFlushDeferredPrepare) }
+        if (!shouldDeferPrepare(mediaId)) {
+            tryFlushDeferredPrepare()
+        }
+    }
+
+    private fun tryFlushDeferredPrepare() {
+        if (released || delegatePrepareStarted) return
+        if (outerCallback == null) return
+        if (shouldDeferPrepare(mediaId)) return
+        startDelegatePrepare(pendingPositionUs)
+    }
+
+    private fun startDelegatePrepare(positionUs: Long) {
+        if (released || delegatePrepareStarted) return
+        delegatePrepareStarted = true
+        unregisterListener?.invoke()
+        unregisterListener = null
+        delegate.prepare(this, positionUs)
+    }
+
+    override fun maybeThrowPrepareError() {
+        if (delegatePrepareStarted) {
+            delegate.maybeThrowPrepareError()
+        }
+    }
+
+    override fun discardBuffer(
+        positionUs: Long,
+        toKeyframe: Boolean,
+    ) {
+        if (delegatePrepareStarted) {
+            delegate.discardBuffer(positionUs, toKeyframe)
+        }
+    }
+
+    override fun readDiscontinuity(): Long =
+        if (delegatePrepareStarted) delegate.readDiscontinuity() else C.TIME_UNSET
+
+    override fun getBufferedPositionUs(): Long =
+        if (delegatePrepareStarted) delegate.bufferedPositionUs else pendingPositionUs
+
+    override fun getNextLoadPositionUs(): Long =
+        if (delegatePrepareStarted) delegate.nextLoadPositionUs else pendingPositionUs
+
+    override fun continueLoading(loadingInfo: LoadingInfo): Boolean {
+        if (!delegatePrepareStarted) {
+            if (!shouldDeferPrepare(mediaId)) {
+                tryFlushDeferredPrepare()
+            }
+            return false
+        }
+        return delegate.continueLoading(loadingInfo)
+    }
+
+    override fun isLoading(): Boolean =
+        delegatePrepareStarted && delegate.isLoading
+
+    override fun reevaluateBuffer(positionUs: Long) {
+        if (delegatePrepareStarted) {
+            delegate.reevaluateBuffer(positionUs)
+        }
+    }
+
+    override fun onPrepared(mediaPeriod: MediaPeriod) {
+        if (!released) {
+            outerCallback?.onPrepared(this)
+        }
+    }
+
+    override fun onContinueLoadingRequested(source: MediaPeriod) {
+        if (!released) {
+            outerCallback?.onContinueLoadingRequested(this)
+        }
+    }
+
+    internal fun markReleased() {
+        released = true
+        outerCallback = null
+        unregisterListener?.invoke()
+        unregisterListener = null
+    }
+}
 
 @OptIn(UnstableApi::class)
 internal class CrossfadeAwareLoadControl(
@@ -198,6 +407,13 @@ internal class CrossfadeHandler(
     @Volatile
     private var fade: ActiveFade? = null
 
+    private class DeferredPrepareEntry(
+        val player: ExoPlayer?,
+        val onChanged: () -> Unit,
+    )
+
+    private val deferredPrepareEntries = CopyOnWriteArraySet<DeferredPrepareEntry>()
+
     @Volatile
     private var outgoingReservation: CrossfadeOutgoingReservation? = null
 
@@ -216,6 +432,37 @@ internal class CrossfadeHandler(
                     add(it.incomingMediaId)
                 }
             }
+
+    fun shouldDeferOutgoingPrepare(
+        player: ExoPlayer,
+        mediaId: String?,
+    ): Boolean = shouldSuppressOutgoingCacheWrite(player, mediaId)
+
+    fun registerDeferredPrepareListener(
+        player: ExoPlayer?,
+        listener: () -> Unit,
+    ): () -> Unit {
+        val entry = DeferredPrepareEntry(player = player, onChanged = listener)
+        deferredPrepareEntries.add(entry)
+        return { deferredPrepareEntries.remove(entry) }
+    }
+
+    fun hasDeferredPrepare(player: ExoPlayer): Boolean =
+        deferredPrepareEntries.any { it.player === player }
+
+    private fun notifyDeferredPrepareListeners() {
+        for (entry in deferredPrepareEntries) {
+            entry.onChanged()
+        }
+    }
+
+    private fun updateOutgoingReservation(nextReservation: CrossfadeOutgoingReservation?) {
+        val previous = outgoingReservation
+        outgoingReservation = nextReservation
+        if (previous != nextReservation) {
+            notifyDeferredPrepareListeners()
+        }
+    }
 
     fun shouldSuppressOutgoingCacheWrite(
         player: ExoPlayer,
@@ -330,7 +577,7 @@ internal class CrossfadeHandler(
             val player = host.exoPlayer
             val position = player.currentPosition
             if (position < plan.triggerPositionMs) {
-                outgoingReservation = plan.toOutgoingReservation(player)
+                updateOutgoingReservation(plan.toOutgoingReservation(player))
                 if (position >= plan.prepareAtPositionMs && incoming == null) prepareIncoming(plan)
                 return
             }
@@ -390,7 +637,7 @@ internal class CrossfadeHandler(
         startMessage?.cancel()
         startMessage = null
         scheduledPlan = null
-        outgoingReservation = nextReservation
+        updateOutgoingReservation(nextReservation)
         releaseIncoming()
     }
 
@@ -483,12 +730,14 @@ internal class CrossfadeHandler(
             clearOutgoingReservationIfOwnedBy(source)
             releasePlayer(next)
             onProtectedMediaChanged()
+            notifyDeferredPrepareListeners()
             onAbandoned(plan)
             return
         }
         if (fade !== state) {
             clearOutgoingReservationIfOwnedBy(source)
             onProtectedMediaChanged()
+            notifyDeferredPrepareListeners()
             return
         }
 
@@ -531,6 +780,7 @@ internal class CrossfadeHandler(
         clearOutgoingReservationIfOwnedBy(state.outgoing)
         releasePlayer(state.outgoing)
         onProtectedMediaChanged()
+        notifyDeferredPrepareListeners()
         if (notify) onFadeFinished()
     }
 
@@ -549,7 +799,7 @@ internal class CrossfadeHandler(
 
     private fun clearOutgoingReservationIfOwnedBy(player: ExoPlayer) {
         if (outgoingReservation?.outgoingPlayer === player) {
-            outgoingReservation = null
+            updateOutgoingReservation(null)
         }
     }
 
