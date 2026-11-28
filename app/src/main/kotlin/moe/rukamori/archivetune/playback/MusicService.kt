@@ -8064,7 +8064,7 @@ class MusicService :
             trimCacheToBytes(
                 cache = playerCache,
                 limitBytes = limitBytes,
-                protectedKey = if (::playerCacheEvictor.isInitialized) playerCacheEvictor.protectedKey else null,
+                protectedKeys = if (::playerCacheEvictor.isInitialized) playerCacheEvictor.protectedKeys else emptySet(),
                 fallbackTotalBytes = { cacheDir.directorySizeBytes() },
             )
         }

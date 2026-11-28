@@ -9,6 +9,7 @@ package moe.rukamori.archivetune.di
 
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
 import moe.rukamori.archivetune.cache.FakeCache
 import org.junit.Assert.assertEquals
@@ -19,7 +20,7 @@ import org.junit.Test
 @OptIn(UnstableApi::class)
 class DynamicLruCacheEvictorTest {
     private class EvictingFakeCache(
-        private val evictor: DynamicLruCacheEvictor,
+        private val evictor: CacheEvictor,
     ) : FakeCache() {
         val removedSpans = mutableListOf<CacheSpan>()
 
@@ -227,5 +228,69 @@ class DynamicLruCacheEvictorTest {
         assertEquals(listOf("song-a"), cache.removedResources)
         assertTrue(cache.getCachedSpans("song-a").isEmpty())
         assertFalse(cache.getCachedSpans("song-b").isEmpty())
+    }
+
+    @Test
+    fun createSessionEvictor_isolatesSpanStateAcrossCacheReinitialization() {
+        val controller = DynamicLruCacheEvictor(initialMaxBytes = 200L)
+
+        // First cache session populates an old span, then is released without calling onSpanRemoved
+        val session1 = controller.createSessionEvictor()
+        val cache1 = EvictingFakeCache(session1)
+        cache1.addSpan(key = "phantom-from-old-cache", position = 0L, length = 150L, lastTouchTimestamp = 1L)
+
+        // Second cache session initializes cleanly without phantom spans stalling eviction
+        val session2 = controller.createSessionEvictor()
+        val cache2 =
+            object : FakeCache() {
+                override fun removeSpan(span: CacheSpan) {
+                    if (getCachedSpans(span.key).isEmpty()) return
+                    super.removeSpan(span)
+                    session2.onSpanRemoved(this, span)
+                }
+            }
+        val spanA = cache2.putSpan(key = "song-a", position = 0L, length = 120L, lastTouchTimestamp = 10L)
+        session2.onSpanAdded(cache2, spanA)
+        val spanB = cache2.putSpan(key = "song-b", position = 0L, length = 120L, lastTouchTimestamp = 20L)
+        session2.onSpanAdded(cache2, spanB)
+
+        assertTrue(cache2.getCachedSpans("song-a").isEmpty())
+        assertEquals(1, cache2.getCachedSpans("song-b").size)
+        assertEquals(120L, cache2.cacheSpace)
+    }
+
+    @Test
+    fun protectsMultipleActiveKeysAndTrimCacheToBytesSkipsAllProtectedKeys() {
+        val evictor = DynamicLruCacheEvictor(initialMaxBytes = 250L)
+        val cache = EvictingFakeCache(evictor)
+
+        cache.addSpan(key = "active-a", position = 0L, length = 100L, lastTouchTimestamp = 1L)
+        cache.addSpan(key = "active-b", position = 0L, length = 100L, lastTouchTimestamp = 2L)
+        cache.addSpan(key = "evictable", position = 0L, length = 50L, lastTouchTimestamp = 3L)
+        evictor.setProtectedKeys(setOf("active-a", "active-b"))
+
+        cache.addSpan(key = "writing", position = 0L, length = 80L, lastTouchTimestamp = 4L)
+
+        assertEquals(1, cache.getCachedSpans("active-a").size)
+        assertEquals(1, cache.getCachedSpans("active-b").size)
+        assertTrue(cache.getCachedSpans("evictable").isEmpty())
+        assertEquals(1, cache.getCachedSpans("writing").size)
+
+        val trimCache = FakeCache()
+        trimCache.putSpan(key = "active-a", position = 0L, length = 200L, lastTouchTimestamp = 1L)
+        trimCache.putSpan(key = "active-b", position = 0L, length = 200L, lastTouchTimestamp = 2L)
+        trimCache.putSpan(key = "evictable-1", position = 0L, length = 150L, lastTouchTimestamp = 5L)
+        trimCache.putSpan(key = "newest", position = 0L, length = 100L, lastTouchTimestamp = 20L)
+
+        trimCacheToBytes(
+            cache = trimCache,
+            limitBytes = 500L,
+            protectedKeys = setOf("active-a", "active-b"),
+        )
+
+        assertFalse(trimCache.getCachedSpans("active-a").isEmpty())
+        assertFalse(trimCache.getCachedSpans("active-b").isEmpty())
+        assertTrue(trimCache.getCachedSpans("evictable-1").isEmpty())
+        assertFalse(trimCache.getCachedSpans("newest").isEmpty())
     }
 }
