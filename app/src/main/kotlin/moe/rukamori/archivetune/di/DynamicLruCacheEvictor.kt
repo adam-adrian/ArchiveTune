@@ -12,6 +12,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import java.util.TreeSet
 
 const val UNLIMITED_PLAYER_CACHE_BYTES = -1L
@@ -42,6 +46,13 @@ class DynamicLruCacheEvictor(
 
     private val defaultSession = SessionEvictor()
 
+    private val _protectedKeyChanges =
+        MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+    val protectedKeyChanges: SharedFlow<Unit> = _protectedKeyChanges.asSharedFlow()
+
     fun setProtectedKey(key: String?) {
         setProtectedKeys(if (key.isNullOrEmpty()) emptySet() else setOf(key))
     }
@@ -50,6 +61,7 @@ class DynamicLruCacheEvictor(
         val normalized = keys.filterTo(LinkedHashSet()) { it.isNotEmpty() }
         if (protectedKeys == normalized) return
         protectedKeys = normalized
+        _protectedKeyChanges.tryEmit(Unit)
     }
 
     fun updateMaxBytes(newMaxBytes: Long) {
