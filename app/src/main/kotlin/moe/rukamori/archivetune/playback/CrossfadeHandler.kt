@@ -175,6 +175,7 @@ internal class CrossfadeHandler(
     private val volumeFor: (mediaId: String) -> Float,
     private val onFadeFinished: () -> Unit,
     private val onAbandoned: (CrossfadePlan) -> Unit,
+    private val onProtectedMediaChanged: () -> Unit = {},
 ) {
     private class ActiveFade(
         val outgoing: ExoPlayer,
@@ -192,6 +193,7 @@ internal class CrossfadeHandler(
     private var prepareMessage: PlayerMessage? = null
     private var startMessage: PlayerMessage? = null
     private var incoming: ExoPlayer? = null
+    @Volatile
     private var incomingPlan: CrossfadePlan? = null
     @Volatile
     private var fade: ActiveFade? = null
@@ -201,6 +203,19 @@ internal class CrossfadeHandler(
 
     val isFading: Boolean
         get() = fade != null
+
+    val activeMediaIds: Set<String>
+        get() =
+            buildSet {
+                incomingPlan?.let {
+                    add(it.outgoingMediaId)
+                    add(it.incomingMediaId)
+                }
+                fade?.let {
+                    add(it.outgoingMediaId)
+                    add(it.incomingMediaId)
+                }
+            }
 
     fun shouldSuppressOutgoingCacheWrite(
         player: ExoPlayer,
@@ -405,6 +420,7 @@ internal class CrossfadeHandler(
         next.prepare()
         incoming = next
         incomingPlan = plan
+        onProtectedMediaChanged()
     }
 
     private fun start(plan: CrossfadePlan) {
@@ -440,6 +456,7 @@ internal class CrossfadeHandler(
                 }
         if (next == null) {
             clearOutgoingReservationIfOwnedBy(source)
+            onProtectedMediaChanged()
             onAbandoned(plan)
             return
         }
@@ -458,17 +475,20 @@ internal class CrossfadeHandler(
                 fadeDurationMs = plan.fadeDurationMs,
             )
         fade = state
+        onProtectedMediaChanged()
         next.volume = 0f
         next.playWhenReady = true
         if (!host.swapTo(next)) {
             fade = null
             clearOutgoingReservationIfOwnedBy(source)
             releasePlayer(next)
+            onProtectedMediaChanged()
             onAbandoned(plan)
             return
         }
         if (fade !== state) {
             clearOutgoingReservationIfOwnedBy(source)
+            onProtectedMediaChanged()
             return
         }
 
@@ -510,6 +530,7 @@ internal class CrossfadeHandler(
         state.outgoing.removeListener(outgoingListener)
         clearOutgoingReservationIfOwnedBy(state.outgoing)
         releasePlayer(state.outgoing)
+        onProtectedMediaChanged()
         if (notify) onFadeFinished()
     }
 
@@ -548,11 +569,17 @@ internal class CrossfadeHandler(
     }
 
     private fun releaseIncoming() {
-        val player = incoming ?: return
+        val hadIncoming = incoming != null || incomingPlan != null
+        val player = incoming
         incoming = null
         incomingPlan = null
-        player.removeListener(incomingListener)
-        releasePlayer(player)
+        if (player != null) {
+            player.removeListener(incomingListener)
+            releasePlayer(player)
+        }
+        if (hadIncoming) {
+            onProtectedMediaChanged()
+        }
     }
 
     private fun loadQueue(

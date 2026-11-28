@@ -1337,6 +1337,7 @@ class MusicService :
                 volumeFor = { mediaId -> currentEffectivePlayerVolumeForMediaId(mediaId).coerceIn(0f, maxSafeGainFactor) },
                 onFadeFinished = ::onCrossfadeFinished,
                 onAbandoned = ::onCrossfadeAbandoned,
+                onProtectedMediaChanged = ::syncActivePlaybackMediaIdWithDownloads,
             )
         sponsorBlockPlaybackController.attach(player, scope)
         playerInitialized.value = true
@@ -7381,11 +7382,16 @@ class MusicService :
                     ?: currentItem?.mediaId
                     ?: currentMediaMetadata.value?.id
             }
+        val activeMediaIds =
+            buildSet {
+                activeMediaId?.let(::add)
+                crossfadeHandler?.activeMediaIds?.let(::addAll)
+            }
         if (::moduleDownloadUtil.isInitialized) {
-            moduleDownloadUtil.setActivePlaybackMediaId(activeMediaId)
+            moduleDownloadUtil.setActivePlaybackMediaIds(activeMediaIds)
         }
         if (::playerCacheEvictor.isInitialized) {
-            playerCacheEvictor.setProtectedKey(activeMediaId)
+            playerCacheEvictor.setProtectedKeys(activeMediaIds)
         }
     }
 
