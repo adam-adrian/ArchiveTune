@@ -19,15 +19,20 @@ internal class PlayerCacheDuplicateEvictor(
     private val onEvictionFailure: (String, Throwable) -> Unit = { _, _ -> },
 ) {
     private val lock = Any()
-    private var activePlaybackMediaId: String? = null
+    private var activePlaybackMediaIds: Set<String> = emptySet()
     private val pendingPlayerCacheEvictions = mutableSetOf<String>()
 
     fun setActivePlaybackMediaId(mediaId: String?) {
+        setActivePlaybackMediaIds(if (mediaId.isNullOrEmpty()) emptySet() else setOf(mediaId))
+    }
+
+    fun setActivePlaybackMediaIds(mediaIds: Set<String>) {
+        val normalized = mediaIds.filterTo(LinkedHashSet()) { it.isNotEmpty() }
         val candidatesToEvict =
             synchronized(lock) {
-                if (activePlaybackMediaId == mediaId) return
-                activePlaybackMediaId = mediaId
-                val ready = pendingPlayerCacheEvictions.filter { it != mediaId }
+                if (activePlaybackMediaIds == normalized) return
+                activePlaybackMediaIds = normalized
+                val ready = pendingPlayerCacheEvictions.filter { it !in activePlaybackMediaIds }
                 ready.forEach(pendingPlayerCacheEvictions::remove)
                 ready
             }
@@ -41,7 +46,7 @@ internal class PlayerCacheDuplicateEvictor(
     fun onDownloadCompleted(mediaId: String) {
         val shouldSchedule =
             synchronized(lock) {
-                if (activePlaybackMediaId == mediaId) {
+                if (mediaId in activePlaybackMediaIds) {
                     pendingPlayerCacheEvictions += mediaId
                     false
                 } else {
@@ -63,7 +68,7 @@ internal class PlayerCacheDuplicateEvictor(
     fun evictIfEligible(mediaId: String): Boolean {
         if (!isDownloadCompleted(mediaId)) return false
         synchronized(lock) {
-            if (activePlaybackMediaId == mediaId) {
+            if (mediaId in activePlaybackMediaIds) {
                 pendingPlayerCacheEvictions += mediaId
                 return false
             }

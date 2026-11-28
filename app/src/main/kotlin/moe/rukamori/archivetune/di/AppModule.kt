@@ -37,9 +37,11 @@ import moe.rukamori.archivetune.utils.get
 import java.io.File
 import java.util.NavigableSet
 import java.util.TreeSet
+import java.util.concurrent.locks.ReentrantLock
 import javax.inject.Inject
 import javax.inject.Qualifier
 import javax.inject.Singleton
+import kotlin.concurrent.withLock
 
 @Qualifier
 @Retention(AnnotationRetention.BINARY)
@@ -113,12 +115,17 @@ internal class NotifyingCacheEvictor(
 internal class LazyCache<T : Cache>(
     private val create: () -> T,
 ) : Cache {
-    private val lock = Any()
+    private val lock = ReentrantLock()
+    private val releaseFinished = lock.newCondition()
+    private var releasing = false
 
     @Volatile private var cache: T? = null
 
     private fun delegate(): T =
-        cache ?: synchronized(lock) {
+        cache ?: lock.withLock {
+            while (releasing) {
+                releaseFinished.awaitUninterruptibly()
+            }
             cache ?: create().also { cache = it }
         }
 
@@ -196,10 +203,20 @@ internal class LazyCache<T : Cache>(
 
     override fun release() {
         val released =
-            synchronized(lock) {
-                cache.also { cache = null }
+            lock.withLock {
+                val existing = cache ?: return
+                cache = null
+                releasing = true
+                existing
             }
-        released?.release()
+        try {
+            released.release()
+        } finally {
+            lock.withLock {
+                releasing = false
+                releaseFinished.signalAll()
+            }
+        }
     }
 }
 

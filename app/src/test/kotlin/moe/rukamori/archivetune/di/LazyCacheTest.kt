@@ -160,4 +160,76 @@ class LazyCacheTest {
         assertNull(firstReleaseError.get())
         assertEquals(1, releaseCalls.get())
     }
+
+    @Test
+    fun delegateWaitsForInProgressReleaseBeforeCreatingNewInstance() {
+        val enteredRelease = CountDownLatch(1)
+        val allowReleaseReturn = CountDownLatch(1)
+        val releaseCompleted = AtomicInteger(0)
+        val createCount = AtomicInteger(0)
+        val secondInitSawCompletedRelease = AtomicInteger(-1)
+
+        val firstDelegate =
+            object : FakeCache() {
+                override fun release() {
+                    enteredRelease.countDown()
+                    assertTrue(allowReleaseReturn.await(5, TimeUnit.SECONDS))
+                    releaseCompleted.set(1)
+                }
+            }
+        val secondDelegate = FakeCache().apply { putSpan("song-2", 0L, 256L) }
+
+        val lazyCache =
+            LazyCache {
+                val count = createCount.incrementAndGet()
+                if (count == 1) {
+                    firstDelegate
+                } else {
+                    secondInitSawCompletedRelease.set(releaseCompleted.get())
+                    secondDelegate
+                }
+            }
+
+        lazyCache.keys
+        assertEquals(1, createCount.get())
+
+        val releaseError = AtomicReference<Throwable?>()
+        val releaseThread =
+            Thread {
+                try {
+                    lazyCache.release()
+                } catch (throwable: Throwable) {
+                    releaseError.set(throwable)
+                }
+            }
+        releaseThread.start()
+        assertTrue(enteredRelease.await(5, TimeUnit.SECONDS))
+
+        val callerKeys = AtomicReference<Set<String>?>()
+        val callerError = AtomicReference<Throwable?>()
+        val callerThread =
+            Thread {
+                try {
+                    callerKeys.set(lazyCache.keys)
+                } catch (throwable: Throwable) {
+                    callerError.set(throwable)
+                }
+            }
+        callerThread.start()
+
+        Thread.sleep(50)
+        assertEquals(1, createCount.get())
+
+        allowReleaseReturn.countDown()
+        releaseThread.join(5_000)
+        callerThread.join(5_000)
+
+        assertTrue(!releaseThread.isAlive)
+        assertTrue(!callerThread.isAlive)
+        assertNull(releaseError.get())
+        assertNull(callerError.get())
+        assertEquals(2, createCount.get())
+        assertEquals(1, secondInitSawCompletedRelease.get())
+        assertEquals(setOf("song-2"), callerKeys.get())
+    }
 }

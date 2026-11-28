@@ -252,6 +252,8 @@ class DownloadUtil
                                 scheduleDownloadedArtwork(download.request.id)
                                 playbackCacheReuseIds.remove(download.request.id)
                                 playerCacheDuplicateEvictor.onDownloadCompleted(download.request.id)
+                            } else if (download.state == Download.STATE_STOPPED) {
+                                playbackCacheReuseIds.remove(download.request.id)
                             } else if (download.state == Download.STATE_FAILED) {
                                 playbackCacheReuseIds.remove(download.request.id)
                                 invalidateResolvedStream(download.request.id)
@@ -325,6 +327,10 @@ class DownloadUtil
 
         fun setActivePlaybackMediaId(mediaId: String?) {
             playerCacheDuplicateEvictor.setActivePlaybackMediaId(mediaId)
+        }
+
+        fun setActivePlaybackMediaIds(mediaIds: Set<String>) {
+            playerCacheDuplicateEvictor.setActivePlaybackMediaIds(mediaIds)
         }
 
         private fun schedulePlayerCacheEviction(mediaId: String) {

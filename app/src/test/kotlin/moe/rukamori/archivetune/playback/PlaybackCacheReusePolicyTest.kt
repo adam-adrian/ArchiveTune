@@ -327,6 +327,20 @@ class PlaybackCacheReusePolicyTest {
         var resolveCalls = 0
 
         downloadCache.putSpan(MEDIA_ID, 0L, 400L)
+        applyDownloadCacheReuseMetadata(
+            downloadCache = downloadCache,
+            mediaId = MEDIA_ID,
+            formatId = 251,
+            contentLength = 1_000L,
+        )
+        playerCache.putSpan(MEDIA_ID, 0L, 400L)
+        playerCache.applyContentMetadataMutations(
+            MEDIA_ID,
+            ContentMetadataMutations().apply {
+                set(PLAYBACK_FORMAT_ID_METADATA_KEY, 251L)
+                ContentMetadataMutations.setContentLength(this, 1_000L)
+            },
+        )
 
         val decision =
             decidePlaybackCacheReuse(
@@ -342,6 +356,83 @@ class PlaybackCacheReusePolicyTest {
 
         assertEquals(PlaybackCacheReuseDecision.ReuseExistingSession, decision)
         assertEquals(0, resolveCalls)
+        assertTrue(MEDIA_ID in reuseIds)
+    }
+
+    @Test
+    fun subsequentOpenWithReuseSessionId_bypassesAndClearsIdWhenFormatOrLengthChangesOrMetadataMissing() {
+        val downloadCache = FakeCache().apply { putSpan(MEDIA_ID, 0L, 400L) }
+        applyDownloadCacheReuseMetadata(
+            downloadCache = downloadCache,
+            mediaId = MEDIA_ID,
+            formatId = 251,
+            contentLength = 1_000L,
+        )
+
+        // Format changed in playerCache (251 -> 140)
+        val wrongFormatPlayerCache =
+            FakeCache().apply {
+                putSpan(MEDIA_ID, 0L, 600L)
+                applyContentMetadataMutations(
+                    MEDIA_ID,
+                    ContentMetadataMutations().apply {
+                        set(PLAYBACK_FORMAT_ID_METADATA_KEY, 140L)
+                        ContentMetadataMutations.setContentLength(this, 1_000L)
+                    },
+                )
+            }
+        val reuseIdsFormat = mutableSetOf(MEDIA_ID)
+        assertEquals(
+            PlaybackCacheReuseDecision.Bypass,
+            decidePlaybackCacheReuse(
+                mediaId = MEDIA_ID,
+                downloadCache = downloadCache,
+                playerCache = wrongFormatPlayerCache,
+                playbackCacheReuseIds = reuseIdsFormat,
+                resolveDownloadStream = { resolvedStream(formatId = 251, contentLength = 1_000L) },
+            ),
+        )
+        assertFalse(MEDIA_ID in reuseIdsFormat)
+
+        // Content length changed in playerCache (1000 -> 1200)
+        val wrongLengthPlayerCache =
+            FakeCache().apply {
+                putSpan(MEDIA_ID, 0L, 600L)
+                applyContentMetadataMutations(
+                    MEDIA_ID,
+                    ContentMetadataMutations().apply {
+                        set(PLAYBACK_FORMAT_ID_METADATA_KEY, 251L)
+                        ContentMetadataMutations.setContentLength(this, 1_200L)
+                    },
+                )
+            }
+        val reuseIdsLength = mutableSetOf(MEDIA_ID)
+        assertEquals(
+            PlaybackCacheReuseDecision.Bypass,
+            decidePlaybackCacheReuse(
+                mediaId = MEDIA_ID,
+                downloadCache = downloadCache,
+                playerCache = wrongLengthPlayerCache,
+                playbackCacheReuseIds = reuseIdsLength,
+                resolveDownloadStream = { resolvedStream(formatId = 251, contentLength = 1_000L) },
+            ),
+        )
+        assertFalse(MEDIA_ID in reuseIdsLength)
+
+        // Missing playerCache metadata (evicted/cleared)
+        val emptyPlayerCache = FakeCache()
+        val reuseIdsMissing = mutableSetOf(MEDIA_ID)
+        assertEquals(
+            PlaybackCacheReuseDecision.Bypass,
+            decidePlaybackCacheReuse(
+                mediaId = MEDIA_ID,
+                downloadCache = downloadCache,
+                playerCache = emptyPlayerCache,
+                playbackCacheReuseIds = reuseIdsMissing,
+                resolveDownloadStream = { resolvedStream(formatId = 251, contentLength = 1_000L) },
+            ),
+        )
+        assertFalse(MEDIA_ID in reuseIdsMissing)
     }
 
     private fun resolvedStream(

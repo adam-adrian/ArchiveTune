@@ -14,8 +14,10 @@ import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.ContentMetadata
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.constants.HideExplicitKey
@@ -29,6 +31,7 @@ import moe.rukamori.archivetune.extensions.filterExplicit
 import moe.rukamori.archivetune.extensions.filterVideo
 import moe.rukamori.archivetune.utils.dataStore
 import java.time.LocalDateTime
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
 internal data class CacheFilterPreferences(
@@ -36,7 +39,30 @@ internal data class CacheFilterPreferences(
     val hideVideo: Boolean,
 )
 
-@OptIn(FlowPreview::class)
+private fun Flow<Unit>.coalesceWithinWindow(windowMs: Long): Flow<Unit> =
+    channelFlow {
+        val pending = AtomicBoolean(false)
+        val wakeup = Channel<Unit>(Channel.CONFLATED)
+        launch {
+            try {
+                collect {
+                    pending.set(true)
+                    wakeup.trySend(Unit)
+                }
+            } finally {
+                wakeup.close()
+            }
+        }
+        for (signal in wakeup) {
+            if (windowMs > 0L) {
+                delay(windowMs)
+            }
+            if (pending.getAndSet(false)) {
+                send(Unit)
+            }
+        }
+    }
+
 internal fun observeCacheRefreshTriggers(
     filterPreferences: Flow<CacheFilterPreferences>,
     cacheInvalidations: Flow<Unit>,
@@ -45,7 +71,7 @@ internal fun observeCacheRefreshTriggers(
     combine(
         filterPreferences.distinctUntilChanged(),
         cacheInvalidations
-            .debounce(debounceMs)
+            .coalesceWithinWindow(debounceMs)
             .onStart { emit(Unit) },
     ) { filters, _ -> filters }
 
@@ -81,7 +107,14 @@ class CachePlaylistViewModel
         }
 
         private suspend fun refreshCachedSongs(filters: CacheFilterPreferences) {
-            val pureCacheIds = playerCache.keys.toSet().subtract(downloadCache.keys.toSet())
+            val pureCacheIds =
+                try {
+                    playerCache.keys.toSet().subtract(downloadCache.keys.toSet())
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    return
+                }
 
             val songs =
                 pureCacheIds
@@ -115,12 +148,14 @@ class CachePlaylistViewModel
 
         private fun Song.isFullyCached(): Boolean {
             val contentLength =
-                ContentMetadata
-                    .getContentLength(playerCache.getContentMetadata(id))
-                    .takeIf { it > 0L }
+                runCatching {
+                    ContentMetadata
+                        .getContentLength(playerCache.getContentMetadata(id))
+                        .takeIf { it > 0L }
+                }.getOrNull()
                     ?: format?.takeIf { it.sourceId == null }?.contentLength?.takeIf { it > 0L }
                     ?: return false
-            return playerCache.isCached(id, 0L, contentLength)
+            return runCatching { playerCache.isCached(id, 0L, contentLength) }.getOrDefault(false)
         }
 
         private companion object {

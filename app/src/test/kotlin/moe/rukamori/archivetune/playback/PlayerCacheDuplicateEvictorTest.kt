@@ -185,6 +185,39 @@ class PlayerCacheDuplicateEvictorTest {
         assertEquals(failure, reportedError)
     }
 
+    @Test
+    fun protectsMultipleActivePlaybackIdsAndEvictsAsEachLeavesActiveSet() {
+        val playerCache =
+            FakeCache().apply {
+                putSpan(SONG_A, 0L, 1_000L)
+                putSpan(SONG_B, 0L, 1_000L)
+            }
+        val completedIds = mutableSetOf(SONG_A, SONG_B)
+        lateinit var evictor: PlayerCacheDuplicateEvictor
+        evictor =
+            PlayerCacheDuplicateEvictor(
+                playerCache = playerCache,
+                isDownloadCompleted = { it in completedIds },
+                scheduleEviction = { evictor.evictIfEligible(it) },
+            )
+
+        evictor.setActivePlaybackMediaIds(setOf(SONG_A, SONG_B))
+        evictor.onDownloadCompleted(SONG_A)
+        evictor.onDownloadCompleted(SONG_B)
+
+        assertFalse(playerCache.getCachedSpans(SONG_A).isEmpty())
+        assertFalse(playerCache.getCachedSpans(SONG_B).isEmpty())
+        assertTrue(playerCache.removedResources.isEmpty())
+
+        evictor.setActivePlaybackMediaIds(setOf(SONG_B))
+        assertTrue(playerCache.getCachedSpans(SONG_A).isEmpty())
+        assertFalse(playerCache.getCachedSpans(SONG_B).isEmpty())
+
+        evictor.setActivePlaybackMediaIds(emptySet())
+        assertTrue(playerCache.getCachedSpans(SONG_B).isEmpty())
+        assertEquals(listOf(SONG_A, SONG_B), playerCache.removedResources)
+    }
+
     private companion object {
         const val SONG_A = "song-a"
         const val SONG_B = "song-b"

@@ -90,4 +90,29 @@ class CachePlaylistRefreshTriggerTest {
                 cancelAndIgnoreRemainingEvents()
             }
         }
+
+    @Test
+    fun continuousInvalidationsFasterThanWindowStillEmitPeriodically() =
+        runBlocking {
+            val initial = CacheFilterPreferences(hideExplicit = false, hideVideo = false)
+            val filters = MutableStateFlow(initial)
+            val invalidations = MutableSharedFlow<Unit>(extraBufferCapacity = 32)
+
+            observeCacheRefreshTriggers(
+                filterPreferences = filters,
+                cacheInvalidations = invalidations,
+                debounceMs = 60L,
+            ).test {
+                assertEquals(initial, awaitItem())
+
+                repeat(8) {
+                    delay(20L)
+                    invalidations.tryEmit(Unit)
+                }
+
+                // Must emit before the continuous burst finishes rather than starving until silence
+                assertEquals(initial, awaitItem())
+                cancelAndIgnoreRemainingEvents()
+            }
+        }
 }

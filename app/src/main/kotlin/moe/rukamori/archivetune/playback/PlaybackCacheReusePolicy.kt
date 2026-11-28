@@ -58,7 +58,33 @@ internal fun decidePlaybackCacheReuse(
     resolveDownloadStream: (String) -> ResolvedAudioStream,
 ): PlaybackCacheReuseDecision {
     if (mediaId in playbackCacheReuseIds) {
-        return PlaybackCacheReuseDecision.ReuseExistingSession
+        val downloadMetadata = downloadCache.getContentMetadata(mediaId)
+        val pinnedDownloadLength =
+            downloadMetadata
+                .get(DOWNLOAD_CONTENT_LENGTH_METADATA_KEY, -1L)
+                .takeIf { it > 0L }
+        val pinnedDownloadFormatId =
+            downloadMetadata
+                .get(DOWNLOAD_FORMAT_ID_METADATA_KEY, -1L)
+                .toInt()
+                .takeIf { it > 0 }
+        val playerMetadata = playerCache.getContentMetadata(mediaId)
+        val playbackContentLength =
+            ContentMetadata
+                .getContentLength(playerMetadata)
+                .takeIf { it > 0L }
+        val playbackFormatId =
+            playerMetadata
+                .get(PLAYBACK_FORMAT_ID_METADATA_KEY, -1L)
+                .toInt()
+                .takeIf { it > 0 }
+        val matchesPinnedFormat =
+            pinnedDownloadFormatId == null || playbackFormatId == pinnedDownloadFormatId
+        if (pinnedDownloadLength != null && playbackContentLength == pinnedDownloadLength && matchesPinnedFormat) {
+            return PlaybackCacheReuseDecision.ReuseExistingSession
+        }
+        playbackCacheReuseIds.remove(mediaId)
+        return PlaybackCacheReuseDecision.Bypass
     }
     if (downloadCache.getCachedSpans(mediaId).isNotEmpty()) {
         return PlaybackCacheReuseDecision.Bypass
