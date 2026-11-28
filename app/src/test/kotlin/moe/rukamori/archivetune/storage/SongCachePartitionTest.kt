@@ -11,6 +11,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.ContentMetadataMutations
 import moe.rukamori.archivetune.cache.FakeCache
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -106,6 +107,35 @@ class SongCachePartitionTest {
         assertEquals(0L, breakdown.clearablePartialBytes)
         assertEquals(1_200L, breakdown.totalBytes)
         assertTrue(breakdown.clearablePartialKeys.isEmpty())
+    }
+
+    @Test
+    fun protectedKeysExcludesMultipleActivePartialEntriesAndReCheckRejectsProtectedOrCompleted() {
+        val cache = FakeCache()
+        cache.putSpan("crossfade-outgoing", 0L, 400L)
+        cache.setContentLength("crossfade-outgoing", 1_000L)
+        cache.putSpan("crossfade-incoming", 0L, 300L)
+        cache.setContentLength("crossfade-incoming", 1_000L)
+        cache.putSpan("stale-partial", 0L, 200L)
+        cache.setContentLength("stale-partial", 1_000L)
+
+        val breakdown =
+            inspectSongCache(
+                cache,
+                protectedKeys = setOf("crossfade-outgoing", "crossfade-incoming"),
+            )
+
+        assertEquals(900L, breakdown.partialBytes)
+        assertEquals(200L, breakdown.clearablePartialBytes)
+        assertEquals(listOf("stale-partial"), breakdown.clearablePartialKeys)
+
+        // Live TOCTOU re-check:
+        assertTrue(isSongCacheKeyClearablePartial(cache, "stale-partial", setOf("crossfade-outgoing")))
+        // Becomes protected before removal
+        assertFalse(isSongCacheKeyClearablePartial(cache, "stale-partial", setOf("stale-partial")))
+        // Finishes caching completely before removal
+        cache.putSpan("stale-partial", 200L, 800L)
+        assertFalse(isSongCacheKeyClearablePartial(cache, "stale-partial", emptySet()))
     }
 
     private fun FakeCache.setContentLength(

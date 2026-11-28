@@ -22,10 +22,45 @@ data class SongCacheBreakdown(
     val totalBytes: Long get() = completeBytes + partialBytes
 }
 
+private fun isSongCacheKeyComplete(
+    playerCache: Cache,
+    key: String,
+): Boolean {
+    val contentLength =
+        runCatching {
+            ContentMetadata.getContentLength(playerCache.getContentMetadata(key))
+        }.getOrDefault(-1L)
+    return contentLength > 0L &&
+        runCatching { playerCache.isCached(key, 0L, contentLength) }.getOrDefault(false)
+}
+
+@OptIn(UnstableApi::class)
+internal fun isSongCacheKeyClearablePartial(
+    playerCache: Cache,
+    key: String,
+    protectedKeys: Set<String> = emptySet(),
+): Boolean {
+    if (key in protectedKeys) return false
+    val spans = runCatching { playerCache.getCachedSpans(key) }.getOrNull().orEmpty()
+    val cachedBytes = spans.sumOf { span -> span.length.coerceAtLeast(0L) }
+    if (cachedBytes <= 0L) return false
+    return !isSongCacheKeyComplete(playerCache, key)
+}
+
 @OptIn(UnstableApi::class)
 internal fun inspectSongCache(
     playerCache: Cache,
-    protectedKey: String? = null,
+    protectedKey: String?,
+): SongCacheBreakdown =
+    inspectSongCache(
+        playerCache = playerCache,
+        protectedKeys = if (protectedKey.isNullOrEmpty()) emptySet() else setOf(protectedKey),
+    )
+
+@OptIn(UnstableApi::class)
+internal fun inspectSongCache(
+    playerCache: Cache,
+    protectedKeys: Set<String> = emptySet(),
 ): SongCacheBreakdown {
     val keys = runCatching { playerCache.keys.toList() }.getOrNull().orEmpty()
     var completeBytes = 0L
@@ -38,19 +73,11 @@ internal fun inspectSongCache(
         val cachedBytes = spans.sumOf { span -> span.length.coerceAtLeast(0L) }
         if (cachedBytes <= 0L) continue
 
-        val contentLength =
-            runCatching {
-                ContentMetadata.getContentLength(playerCache.getContentMetadata(key))
-            }.getOrDefault(-1L)
-        val isComplete =
-            contentLength > 0L &&
-                runCatching { playerCache.isCached(key, 0L, contentLength) }.getOrDefault(false)
-
-        if (isComplete) {
+        if (isSongCacheKeyComplete(playerCache, key)) {
             completeBytes += cachedBytes
         } else {
             partialBytes += cachedBytes
-            if (key != protectedKey) {
+            if (key !in protectedKeys) {
                 clearablePartialBytes += cachedBytes
                 clearablePartialKeys += key
             }

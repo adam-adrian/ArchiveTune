@@ -1016,26 +1016,29 @@ private fun StorageCategoryCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                if (onLimitClick != null && limitMegabytes != null) {
-                    OutlinedButton(
-                        onClick = onLimitClick,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier.weight(1f, fill = false),
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.tune),
-                            contentDescription = null,
-                            modifier = Modifier.size(ButtonDefaults.IconSize),
-                        )
-                        Spacer(Modifier.width(ButtonDefaults.IconSpacing))
-                        Text(
-                            text = stringResource(R.string.storage_limit_value, cacheLimitLabel(limitMegabytes)),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (onLimitClick != null && limitMegabytes != null) {
+                        OutlinedButton(
+                            onClick = onLimitClick,
+                            shapes = ButtonDefaults.shapes(),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.tune),
+                                contentDescription = null,
+                                modifier = Modifier.size(ButtonDefaults.IconSize),
+                            )
+                            Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+                            Text(
+                                text = stringResource(R.string.storage_limit_value, cacheLimitLabel(limitMegabytes)),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
-                Spacer(Modifier.weight(1f))
                 if (category == StorageCategory.SONG_CACHE && onClearPartial != null) {
                     SongCacheClearSplitButton(
                         sizeBytes = sizeBytes,
@@ -1047,7 +1050,7 @@ private fun StorageCategoryCard(
                 } else {
                     FilledTonalButton(
                         onClick = onClear,
-                        enabled = sizeBytes != 0L,
+                        enabled = sizeBytes != null && sizeBytes > 0L,
                         shapes = ButtonDefaults.shapes(),
                     ) {
                         Icon(
@@ -1157,10 +1160,11 @@ private fun SongCacheClearSplitButton(
     val colorScheme = MaterialTheme.colorScheme
     val clearablePartial = clearablePartialSongCacheBytes ?: 0L
     val partialBytes = partialSongCacheBytes ?: 0L
+    val canClearAll = sizeBytes != null && sizeBytes > 0L
     var clearMenuExpanded by remember { mutableStateOf(false) }
 
-    LaunchedEffect(sizeBytes) {
-        if (sizeBytes == 0L) clearMenuExpanded = false
+    LaunchedEffect(canClearAll) {
+        if (!canClearAll) clearMenuExpanded = false
     }
 
     val chevronRotation by animateFloatAsState(
@@ -1174,7 +1178,7 @@ private fun SongCacheClearSplitButton(
             leadingButton = {
                 SplitButtonDefaults.TonalLeadingButton(
                     onClick = onClear,
-                    enabled = sizeBytes != 0L,
+                    enabled = canClearAll,
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.delete),
@@ -1189,7 +1193,7 @@ private fun SongCacheClearSplitButton(
                 SplitButtonDefaults.TonalTrailingButton(
                     checked = clearMenuExpanded,
                     onCheckedChange = { clearMenuExpanded = it },
-                    enabled = sizeBytes != 0L,
+                    enabled = canClearAll,
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.expand_more),
@@ -1256,7 +1260,7 @@ private fun SongCacheClearSplitButton(
                         } else {
                             null
                         },
-                    enabled = sizeBytes != 0L,
+                    enabled = canClearAll,
                     colors =
                         MenuDefaults.itemColors(
                             textColor = colorScheme.error,

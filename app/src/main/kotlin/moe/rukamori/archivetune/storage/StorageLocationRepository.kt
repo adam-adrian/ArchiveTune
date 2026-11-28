@@ -248,7 +248,7 @@ class StorageLocationRepository
                 .flowOn(Dispatchers.IO)
 
         private fun measureUsage(): StorageUsage {
-            val songBreakdown = inspectSongCache(playerCache, protectedKey = playerCacheEvictor.protectedKey)
+            val songBreakdown = inspectSongCache(playerCache, protectedKeys = playerCacheEvictor.protectedKeys)
             val songCacheBytes =
                 if (songBreakdown.totalBytes > 0L) {
                     songBreakdown.totalBytes
@@ -475,9 +475,21 @@ class StorageLocationRepository
             val partialKeys =
                 inspectSongCache(
                     playerCache = playerCache,
-                    protectedKey = playerCacheEvictor.protectedKey,
+                    protectedKeys = playerCacheEvictor.protectedKeys,
                 ).clearablePartialKeys
-            return clearMediaCacheKeys(playerCache, partialKeys, StorageCacheKind.PARTIAL_SONGS, onProgress)
+            return clearMediaCacheKeys(
+                cache = playerCache,
+                keys = partialKeys,
+                kind = StorageCacheKind.PARTIAL_SONGS,
+                onProgress = onProgress,
+                shouldRemove = { key ->
+                    isSongCacheKeyClearablePartial(
+                        playerCache = playerCache,
+                        key = key,
+                        protectedKeys = playerCacheEvictor.protectedKeys,
+                    )
+                },
+            )
         }
 
         private suspend fun clearMediaCacheKeys(
@@ -485,6 +497,7 @@ class StorageLocationRepository
             keys: List<String>,
             kind: StorageCacheKind,
             onProgress: suspend (StorageCacheClearProgress) -> Unit,
+            shouldRemove: (String) -> Boolean = { true },
         ): Boolean {
             val workUnitsByKey =
                 keys.associateWith { key ->
@@ -507,8 +520,10 @@ class StorageLocationRepository
 
             keys.forEach { key ->
                 currentCoroutineContext().ensureActive()
-                val removed = runCatching { cache.removeResource(key) }.isSuccess
-                if (!removed) cleared = false
+                if (shouldRemove(key)) {
+                    val removed = runCatching { cache.removeResource(key) }.isSuccess
+                    if (!removed) cleared = false
+                }
                 progressReporter.emit(workUnitsByKey.getValue(key))
             }
             progressReporter.emitRemaining()
