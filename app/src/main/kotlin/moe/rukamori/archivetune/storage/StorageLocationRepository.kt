@@ -287,6 +287,7 @@ class StorageLocationRepository
             onProgress: suspend (StorageMigrationProgress) -> Unit,
         ): StorageFolderUpdateResult =
             withContext(Dispatchers.IO) {
+                var migrationSucceeded = false
                 try {
                     val preferencesSnapshot = context.dataStore.data.first()
                     val previousUri = preferencesSnapshot[StorageFolderTreeUriKey]
@@ -295,7 +296,9 @@ class StorageLocationRepository
                         options.firstOrNull { option -> option.id == optionId }
                             ?: return@withContext StorageFolderUpdateResult.UnsupportedProvider
                     if (selectedOption.kind == StorageLocationKind.INTERNAL) {
-                        return@withContext resetFolderAndMoveCache(onProgress)
+                        return@withContext resetFolderAndMoveCache(onProgress).also { result ->
+                            migrationSucceeded = result == StorageFolderUpdateResult.Success
+                        }
                     }
 
                     val targetRoot = File(selectedOption.rootPath).canonicalFile
@@ -320,9 +323,12 @@ class StorageLocationRepository
                         .apply()
                     releasePersistedPermission(previousUri, replacementUri = null)
                     StorageRestartScheduler.schedule(context)
+                    migrationSucceeded = true
                     StorageFolderUpdateResult.Success
                 } finally {
-                    manualRefreshSignal.tryEmit(Unit)
+                    if (!migrationSucceeded) {
+                        manualRefreshSignal.tryEmit(Unit)
+                    }
                 }
             }
 

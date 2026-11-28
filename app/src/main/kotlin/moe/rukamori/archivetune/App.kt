@@ -72,6 +72,7 @@ import moe.rukamori.archivetune.utils.toPlaybackAuthState
 import okhttp3.Dns
 import okio.Path.Companion.toOkioPath
 import timber.log.Timber
+import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.net.Proxy
@@ -112,6 +113,10 @@ class App :
     @Volatile private var isInitialized = false
 
     @Volatile private var imageDiskCache: LazyToggleableImageDiskCache? = null
+
+    @Volatile private var latestMaxImageCacheSizeMb: Int? = null
+
+    @Volatile private var hasCollectedMaxImageCacheSize: Boolean = false
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
@@ -412,6 +417,8 @@ class App :
                 .map { prefs -> prefs[MaxImageCacheSizeKey] }
                 .distinctUntilChanged()
                 .collect { maxImageCacheSizeMb ->
+                    latestMaxImageCacheSizeMb = maxImageCacheSizeMb
+                    hasCollectedMaxImageCacheSize = true
                     imageDiskCache?.updateLimitMegabytes(maxImageCacheSizeMb)
                 }
         }
@@ -419,7 +426,9 @@ class App :
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         val smartTrimmer = dataStore[SmartTrimmerKey] ?: false
-        val imageCacheConfig = resolveImageDiskCacheConfig(dataStore[MaxImageCacheSizeKey])
+        val initialMaxImageCacheSizeMb =
+            if (hasCollectedMaxImageCacheSize) latestMaxImageCacheSizeMb else dataStore[MaxImageCacheSizeKey]
+        val imageCacheConfig = resolveImageDiskCacheConfig(initialMaxImageCacheSizeMb)
         val cacheDir = StorageLocationRepository.cacheDirectory(this, StorageFolderKind.IMAGE_CACHE)
 
         val diskCache =
@@ -439,6 +448,12 @@ class App :
                         runCatching { child.deleteRecursively() }
                     }
                 },
+                measureUnopenedDirectory = {
+                    cacheDir
+                        .walkTopDown()
+                        .filter(File::isFile)
+                        .sumOf { file -> runCatching { file.length() }.getOrDefault(0L) }
+                },
                 onCacheChanged = {
                     if (::imageCacheInvalidationSignal.isInitialized) {
                         imageCacheInvalidationSignal.notifyChanged()
@@ -446,6 +461,9 @@ class App :
                 },
             )
         imageDiskCache = diskCache
+        if (hasCollectedMaxImageCacheSize) {
+            diskCache.updateLimitMegabytes(latestMaxImageCacheSizeMb)
+        }
 
         return ImageLoader
             .Builder(this)

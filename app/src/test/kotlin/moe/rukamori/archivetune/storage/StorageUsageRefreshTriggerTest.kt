@@ -111,4 +111,32 @@ class StorageUsageRefreshTriggerTest {
                 cancelAndIgnoreRemainingEvents()
             }
         }
+
+    @Test
+    fun continuousInvalidationsFasterThanWindowStillEmitPeriodically() =
+        runBlocking {
+            val mediaInvalidations = MutableSharedFlow<Unit>(extraBufferCapacity = 32)
+            val canvasInvalidations = MutableSharedFlow<Unit>(extraBufferCapacity = 32)
+            val imageInvalidations = MutableSharedFlow<Unit>(extraBufferCapacity = 32)
+            val manualRefreshes = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+
+            observeStorageUsageRefreshTriggers(
+                mediaCacheInvalidations = mediaInvalidations,
+                canvasCacheInvalidations = canvasInvalidations,
+                imageCacheInvalidations = imageInvalidations,
+                manualRefreshes = manualRefreshes,
+                debounceMillis = 60L,
+            ).test {
+                assertEquals(Unit, awaitItem())
+
+                repeat(8) {
+                    delay(20L)
+                    mediaInvalidations.tryEmit(Unit)
+                }
+
+                // Must emit before the continuous burst ends rather than starving until silence
+                assertEquals(Unit, awaitItem())
+                cancelAndIgnoreRemainingEvents()
+            }
+        }
 }

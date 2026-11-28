@@ -57,6 +57,7 @@ internal class LazyToggleableImageDiskCache(
     private val trimOnFirstInit: Boolean,
     private val createDelegate: (Long) -> DiskCache,
     private val clearUnopenedDirectory: () -> Unit = {},
+    private val measureUnopenedDirectory: () -> Long = { 0L },
     private val onCacheChanged: () -> Unit = {},
 ) : DiskCache {
     private val lock = Any()
@@ -74,11 +75,21 @@ internal class LazyToggleableImageDiskCache(
 
     fun updateLimitMegabytes(maxImageCacheSizeMb: Int?) {
         val config = resolveImageDiskCacheConfig(maxImageCacheSizeMb)
+        var didRecreateReset = false
         synchronized(lock) {
             enabled = config.policy == CachePolicy.ENABLED && config.maxSizeBytes > 0L
-            if (delegate == null && config.maxSizeBytes > 0L) {
+            if (config.maxSizeBytes > 0L) {
                 pendingMaxSizeBytes = config.maxSizeBytes
+                val existing = delegate
+                if (existing != null && existing.maxSize != config.maxSizeBytes) {
+                    runCatching { existing.shutdown() }
+                    delegate = null
+                    didRecreateReset = true
+                }
             }
+        }
+        if (didRecreateReset) {
+            onCacheChanged()
         }
     }
 
@@ -112,7 +123,10 @@ internal class LazyToggleableImageDiskCache(
     }
 
     override val size: Long
-        get() = if (enabled) ensureDelegate()?.size ?: 0L else delegate?.size ?: 0L
+        get() =
+            synchronized(lock) {
+                delegate?.size ?: if (isShutDown) 0L else measureUnopenedDirectory()
+            }
 
     override val maxSize: Long
         get() = if (!enabled) 0L else (delegate?.maxSize ?: pendingMaxSizeBytes)
@@ -137,12 +151,15 @@ internal class LazyToggleableImageDiskCache(
     }
 
     override fun clear() {
-        val existing = synchronized(lock) { delegate }
-        if (existing != null) {
-            existing.clear()
-        } else {
-            clearUnopenedDirectory()
-        }
+        val existing =
+            synchronized(lock) {
+                val current = delegate
+                if (current == null) {
+                    clearUnopenedDirectory()
+                }
+                current
+            }
+        existing?.clear()
         onCacheChanged()
     }
 

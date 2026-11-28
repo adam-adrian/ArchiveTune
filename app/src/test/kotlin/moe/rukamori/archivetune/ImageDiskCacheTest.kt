@@ -385,6 +385,109 @@ class ImageDiskCacheTest {
         assertEquals(0, noTrimNotifications)
     }
 
+    @Test
+    fun liveNonZeroLimitChangesRecreateDelegateWithNewMaxSize() {
+        val cacheDir = "/virtual/coil".toPath()
+        val delegates = mutableListOf<FakeDiskCache>()
+        var notifications = 0
+        val mib = 1024L * 1024L
+
+        val cache =
+            LazyToggleableImageDiskCache(
+                directory = cacheDir,
+                initialConfig = resolveImageDiskCacheConfig(512),
+                trimOnFirstInit = false,
+                createDelegate = { limit ->
+                    FakeDiskCache(directory = cacheDir, maxSize = limit).also(delegates::add)
+                },
+                onCacheChanged = { notifications++ },
+            )
+
+        cache.openEditor("cover-1")?.commit()
+        assertEquals(1, delegates.size)
+        assertEquals(512L * mib, cache.maxSize)
+
+        // Same limit does not recreate
+        cache.updateLimitMegabytes(512)
+        assertEquals(1, delegates.size)
+        assertEquals(0, delegates[0].shutdownCalls)
+
+        // 512 -> 128 shuts down active delegate and lazily creates 128 MB delegate on next use
+        notifications = 0
+        cache.updateLimitMegabytes(128)
+        assertEquals(1, delegates[0].shutdownCalls)
+        assertEquals(1, notifications)
+        assertEquals(128L * mib, cache.maxSize)
+        cache.openEditor("cover-2")?.commit()
+        assertEquals(2, delegates.size)
+        assertEquals(128L * mib, delegates[1].maxSize)
+
+        // 128 -> Unlimited (-1) shuts down and recreates with Long.MAX_VALUE
+        cache.updateLimitMegabytes(-1)
+        assertEquals(1, delegates[1].shutdownCalls)
+        assertEquals(Long.MAX_VALUE, cache.maxSize)
+        cache.openEditor("cover-3")?.commit()
+        assertEquals(3, delegates.size)
+        assertEquals(Long.MAX_VALUE, delegates[2].maxSize)
+
+        // Unlimited -> 0 -> 128 shuts down previous delegate when enabling at 128 MB
+        cache.updateLimitMegabytes(0)
+        assertEquals(0L, cache.maxSize)
+        assertEquals(0, delegates[2].shutdownCalls)
+        cache.updateLimitMegabytes(128)
+        assertEquals(1, delegates[2].shutdownCalls)
+        assertEquals(128L * mib, cache.maxSize)
+        cache.openEditor("cover-4")?.commit()
+        assertEquals(4, delegates.size)
+        assertEquals(128L * mib, delegates[3].maxSize)
+    }
+
+    @Test
+    fun sizeDoesNotOpenDelegateAfterClearAndReflectsUnopenedFilesWhenDisabled() {
+        val cacheDir = "/virtual/coil".toPath()
+        var createCalls = 0
+        var unopenedSize = 4_096L
+        var unopenedClears = 0
+
+        val disabledWithLeftover =
+            LazyToggleableImageDiskCache(
+                directory = cacheDir,
+                initialConfig = resolveImageDiskCacheConfig(0),
+                trimOnFirstInit = false,
+                createDelegate = { limit ->
+                    createCalls++
+                    FakeDiskCache(directory = cacheDir, maxSize = limit)
+                },
+                clearUnopenedDirectory = {
+                    unopenedClears++
+                    unopenedSize = 0L
+                },
+                measureUnopenedDirectory = { unopenedSize },
+            )
+        assertEquals(4_096L, disabledWithLeftover.size)
+        assertEquals(0, createCalls)
+        disabledWithLeftover.clear()
+        assertEquals(1, unopenedClears)
+        assertEquals(0L, disabledWithLeftover.size)
+        assertEquals(0, createCalls)
+
+        val enabledUnopened =
+            LazyToggleableImageDiskCache(
+                directory = cacheDir,
+                initialConfig = resolveImageDiskCacheConfig(512),
+                trimOnFirstInit = false,
+                createDelegate = { limit ->
+                    createCalls++
+                    FakeDiskCache(directory = cacheDir, maxSize = limit)
+                },
+                clearUnopenedDirectory = { unopenedSize = 0L },
+                measureUnopenedDirectory = { unopenedSize },
+            )
+        enabledUnopened.clear()
+        assertEquals(0L, enabledUnopened.size)
+        assertEquals(0, createCalls)
+    }
+
     private class FakeDiskCache(
         override val directory: Path,
         override val maxSize: Long,

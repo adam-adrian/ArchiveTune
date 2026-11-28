@@ -7,15 +7,41 @@
 
 package moe.rukamori.archivetune.storage
 
-import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal const val STORAGE_USAGE_REFRESH_DEBOUNCE_MILLIS = 250L
 
-@OptIn(FlowPreview::class)
+private fun Flow<Unit>.coalesceWithinWindow(windowMillis: Long): Flow<Unit> =
+    channelFlow {
+        val pending = AtomicBoolean(false)
+        val wakeup = Channel<Unit>(Channel.CONFLATED)
+        launch {
+            try {
+                collect {
+                    pending.set(true)
+                    wakeup.trySend(Unit)
+                }
+            } finally {
+                wakeup.close()
+            }
+        }
+        for (signal in wakeup) {
+            if (windowMillis > 0L) {
+                delay(windowMillis)
+            }
+            if (pending.getAndSet(false)) {
+                send(Unit)
+            }
+        }
+    }
+
 internal fun observeStorageUsageRefreshTriggers(
     mediaCacheInvalidations: Flow<Unit>,
     canvasCacheInvalidations: Flow<Unit>,
@@ -30,5 +56,5 @@ internal fun observeStorageUsageRefreshTriggers(
             mediaCacheInvalidations,
             canvasCacheInvalidations,
             imageCacheInvalidations,
-        ).debounce(debounceMillis),
+        ).coalesceWithinWindow(debounceMillis),
     )
