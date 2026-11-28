@@ -4069,11 +4069,12 @@ class MusicService :
                 ?: -1
         var insertedNewSong = false
         database.withTransaction {
-            if (song == null) {
+            val latestSong = song(mediaId).first()
+            if (latestSong == null) {
                 insert(mediaMetadata.copy(duration = duration))
                 insertedNewSong = true
-            } else if (song.song.duration == -1 && duration > 0) {
-                update(song.song.copy(duration = duration))
+            } else if (latestSong.song.duration == -1 && duration > 0) {
+                update(latestSong.song.copy(duration = duration))
             }
         }
         if (insertedNewSong) {
@@ -7261,7 +7262,7 @@ class MusicService :
     }
 
     private fun isCurrentPlaybackItemLocal(currentMediaMetadata: MediaMetadata): Boolean =
-        currentSong.value?.song?.isLocal == true ||
+        currentSong.value?.takeIf { it.song.id == currentMediaMetadata.id }?.song?.isLocal == true ||
             currentMediaMetadata.id.trim().isLocalMediaId() ||
             player.currentMediaItem
                 ?.localConfiguration
