@@ -4901,7 +4901,20 @@ class MusicService :
 
     internal fun removeQueueItems(windows: List<Timeline.Window>): QueueRemoval? {
         if (isTogetherGuestSession()) return null
-        return QueueRemoval.remove(queueEditPlayer(), windows).also { pendingQueueRemoval = it }
+        val editPlayer = queueEditPlayer()
+        val currentIndex = editPlayer.currentMediaItemIndex
+        val timeline = editPlayer.currentTimeline
+        if (
+            editPlayer === localPlayer &&
+            !timeline.isEmpty &&
+            currentIndex in 0 until timeline.windowCount
+        ) {
+            val currentUid = timeline.getWindow(currentIndex, Timeline.Window()).uid
+            if (windows.any { it.uid == currentUid }) {
+                crossfadeHandler?.clearSchedule()
+            }
+        }
+        return QueueRemoval.remove(editPlayer, windows).also { pendingQueueRemoval = it }
     }
 
     internal fun restoreQueueItems(removal: QueueRemoval): Boolean {

@@ -259,4 +259,43 @@ class CrossfadeCachePolicyTest {
             ),
         )
     }
+
+    @Test
+    fun shouldBlockFadingOutgoing_blocksNonOutgoingMediaOnlyOnFadingOutgoingPlayer() {
+        assertTrue(
+            shouldBlockFadingOutgoing(
+                isFadingOutgoingPlayer = true,
+                fadingOutgoingMediaId = "song-a",
+                targetMediaId = "song-b",
+            ),
+        )
+        assertFalse(
+            shouldBlockFadingOutgoing(
+                isFadingOutgoingPlayer = true,
+                fadingOutgoingMediaId = "song-a",
+                targetMediaId = "song-a",
+            ),
+        )
+        assertFalse(
+            shouldBlockFadingOutgoing(
+                isFadingOutgoingPlayer = false,
+                fadingOutgoingMediaId = "song-a",
+                targetMediaId = "song-b",
+            ),
+        )
+        assertFalse(
+            shouldBlockFadingOutgoing(
+                isFadingOutgoingPlayer = true,
+                fadingOutgoingMediaId = "song-a",
+                targetMediaId = null,
+            ),
+        )
+        assertFalse(
+            shouldBlockFadingOutgoing(
+                isFadingOutgoingPlayer = true,
+                fadingOutgoingMediaId = "song-a",
+                targetMediaId = "",
+            ),
+        )
+    }
 }

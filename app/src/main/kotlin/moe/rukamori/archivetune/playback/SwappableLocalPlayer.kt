@@ -117,6 +117,38 @@ internal class SwappableLocalPlayer(
         super.setMediaItems(mediaItems, startIndex, startPositionMs)
     }
 
+    override fun removeMediaItem(index: Int) {
+        if (index == currentMediaItemIndex) onBeforeTrackChange?.invoke()
+        super.removeMediaItem(index)
+    }
+
+    override fun removeMediaItems(
+        fromIndex: Int,
+        toIndex: Int,
+    ) {
+        val currentIndex = currentMediaItemIndex
+        if (currentIndex in fromIndex until toIndex) onBeforeTrackChange?.invoke()
+        super.removeMediaItems(fromIndex, toIndex)
+    }
+
+    override fun replaceMediaItem(
+        index: Int,
+        mediaItem: MediaItem,
+    ) {
+        if (index == currentMediaItemIndex) onBeforeTrackChange?.invoke()
+        super.replaceMediaItem(index, mediaItem)
+    }
+
+    override fun replaceMediaItems(
+        fromIndex: Int,
+        toIndex: Int,
+        mediaItems: List<MediaItem>,
+    ) {
+        val currentIndex = currentMediaItemIndex
+        if (currentIndex in fromIndex until toIndex) onBeforeTrackChange?.invoke()
+        super.replaceMediaItems(fromIndex, toIndex, mediaItems)
+    }
+
     override fun clearMediaItems() {
         onBeforeTrackChange?.invoke()
         super.clearMediaItems()

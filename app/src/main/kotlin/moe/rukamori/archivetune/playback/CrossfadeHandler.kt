@@ -88,6 +88,15 @@ internal fun shouldDeferCrossfadeOutgoingLoad(
         !loadingMediaId.isNullOrEmpty() &&
         loadingMediaId == incomingMediaId
 
+internal fun shouldBlockFadingOutgoing(
+    isFadingOutgoingPlayer: Boolean,
+    fadingOutgoingMediaId: String,
+    targetMediaId: String?,
+): Boolean =
+    isFadingOutgoingPlayer &&
+        !targetMediaId.isNullOrEmpty() &&
+        targetMediaId != fadingOutgoingMediaId
+
 @OptIn(UnstableApi::class)
 internal class CrossfadeAwareLoadControl(
     private val delegate: LoadControl,
@@ -184,6 +193,7 @@ internal class CrossfadeHandler(
     private var startMessage: PlayerMessage? = null
     private var incoming: ExoPlayer? = null
     private var incomingPlan: CrossfadePlan? = null
+    @Volatile
     private var fade: ActiveFade? = null
 
     @Volatile
@@ -196,6 +206,17 @@ internal class CrossfadeHandler(
         player: ExoPlayer,
         mediaId: String?,
     ): Boolean {
+        val activeFade = fade
+        if (
+            activeFade != null &&
+            shouldBlockFadingOutgoing(
+                isFadingOutgoingPlayer = activeFade.outgoing === player,
+                fadingOutgoingMediaId = activeFade.outgoingMediaId,
+                targetMediaId = mediaId,
+            )
+        ) {
+            return true
+        }
         val reservation = outgoingReservation ?: return false
         return shouldSuppressCrossfadeOutgoingWrite(
             isOutgoingPlayer = reservation.outgoingPlayer === player,
@@ -212,6 +233,17 @@ internal class CrossfadeHandler(
         loadingWindowIndex: Int,
         loadingMediaId: String?,
     ): Boolean {
+        val activeFade = fade
+        if (
+            activeFade != null &&
+            shouldBlockFadingOutgoing(
+                isFadingOutgoingPlayer = activeFade.outgoing === player,
+                fadingOutgoingMediaId = activeFade.outgoingMediaId,
+                targetMediaId = loadingMediaId,
+            )
+        ) {
+            return true
+        }
         val reservation = outgoingReservation ?: return false
         return shouldDeferCrossfadeOutgoingLoad(
             isOutgoingPlayer = reservation.outgoingPlayer === player,
