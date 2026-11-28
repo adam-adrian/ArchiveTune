@@ -219,6 +219,7 @@ import moe.rukamori.archivetune.db.entities.RelatedSongMap
 import moe.rukamori.archivetune.db.entities.Song
 import moe.rukamori.archivetune.db.entities.SongEntity
 import moe.rukamori.archivetune.db.entities.needsRemoteFetch
+import moe.rukamori.archivetune.di.CacheInvalidationSignal
 import moe.rukamori.archivetune.di.DownloadCache
 import moe.rukamori.archivetune.di.DynamicLruCacheEvictor
 import moe.rukamori.archivetune.di.PlayerCache
@@ -846,6 +847,9 @@ class MusicService :
     @Inject
     @DownloadCache
     lateinit var downloadCache: Cache
+
+    @Inject
+    lateinit var cacheInvalidationSignal: CacheInvalidationSignal
 
     private lateinit var localPlaybackPlayer: SwappableLocalPlayer
     val localPlayer: ExoPlayer
@@ -4008,9 +4012,18 @@ class MusicService :
         val hasResolvedDuration: Boolean,
     )
 
+    private fun notifyCacheInvalidationIfCached(mediaId: String) {
+        if (!::cacheInvalidationSignal.isInitialized || !::playerCache.isInitialized) return
+        val hasCachedSpans = runCatching { playerCache.getCachedSpans(mediaId).isNotEmpty() }.getOrDefault(false)
+        if (hasCachedSpans) {
+            cacheInvalidationSignal.notifyChanged()
+        }
+    }
+
     private fun launchRecoverSong(
         mediaId: String,
         playbackData: YTPlayerUtils.PlaybackData? = null,
+        fallbackMetadata: MediaMetadata? = null,
     ) {
         if (!songRecoveryGate.tryAcquire(mediaId, hasPlaybackData = playbackData != null)) {
             return
@@ -4019,7 +4032,7 @@ class MusicService :
             var succeeded = false
             var hasResolvedDuration = false
             try {
-                val outcome = recoverSong(mediaId, playbackData)
+                val outcome = recoverSong(mediaId, playbackData, fallbackMetadata)
                 succeeded = outcome.succeeded
                 hasResolvedDuration = outcome.hasResolvedDuration
             } finally {
@@ -4035,12 +4048,15 @@ class MusicService :
     private suspend fun recoverSong(
         mediaId: String,
         playbackData: YTPlayerUtils.PlaybackData? = null,
+        fallbackMetadata: MediaMetadata? = null,
     ): SongRecoveryOutcome {
         val song = database.song(mediaId).first()
         val mediaMetadata =
-            withContext(Dispatchers.Main) {
-                player.findNextMediaItemById(mediaId)?.metadata
-            } ?: return SongRecoveryOutcome(succeeded = false, hasResolvedDuration = false)
+            fallbackMetadata
+                ?: withContext(Dispatchers.Main) {
+                    player.findNextMediaItemById(mediaId)?.metadata
+                }
+                ?: return SongRecoveryOutcome(succeeded = false, hasResolvedDuration = false)
         val duration =
             song?.song?.duration?.takeIf { it != -1 }
                 ?: mediaMetadata.duration.takeIf { it != -1 }
@@ -4051,12 +4067,17 @@ class MusicService :
                         ?.videoDetails
                 )?.lengthSeconds?.toInt()
                 ?: -1
-        database.query {
+        var insertedNewSong = false
+        database.withTransaction {
             if (song == null) {
                 insert(mediaMetadata.copy(duration = duration))
-            } else if (song.song.duration == -1) {
+                insertedNewSong = true
+            } else if (song.song.duration == -1 && duration > 0) {
                 update(song.song.copy(duration = duration))
             }
+        }
+        if (insertedNewSong) {
+            notifyCacheInvalidationIfCached(mediaId)
         }
         val hasResolvedDuration = duration > 0
         if (mediaMetadata.isPodcast) {
@@ -7026,19 +7047,26 @@ class MusicService :
         mediaMetadata: moe.rukamori.archivetune.models.MediaMetadata?,
     ): Long? =
         try {
-            database.withTransaction {
-                if (song(mediaId).first() == null && mediaMetadata != null) {
-                    insert(mediaMetadata)
-                }
+            var insertedNewSong = false
+            val eventId =
+                database.withTransaction {
+                    if (song(mediaId).first() == null && mediaMetadata != null) {
+                        insert(mediaMetadata)
+                        insertedNewSong = true
+                    }
 
-                insert(
-                    Event(
-                        songId = mediaId,
-                        timestamp = LocalDateTime.now(),
-                        playTime = playTimeMs,
-                    ),
-                ).takeIf { it > 0L }
+                    insert(
+                        Event(
+                            songId = mediaId,
+                            timestamp = LocalDateTime.now(),
+                            playTime = playTimeMs,
+                        ),
+                    ).takeIf { it > 0L }
+                }
+            if (insertedNewSong) {
+                notifyCacheInvalidationIfCached(mediaId)
             }
+            eventId
         } catch (_: SQLException) {
             null
         } catch (throwable: Throwable) {
@@ -7182,6 +7210,14 @@ class MusicService :
         val timelineEmpty = player.currentTimeline.isEmpty || player.mediaItemCount == 0 || player.currentMediaItem == null
         currentMediaMetadata.value = if (timelineEmpty) null else (mediaItem?.metadata ?: player.currentMetadata)
         syncActivePlaybackMediaIdWithDownloads()
+        currentMediaMetadata.value?.let { activeMetadata ->
+            if (!isCurrentPlaybackItemLocal(activeMetadata)) {
+                launchRecoverSong(
+                    mediaId = activeMetadata.id,
+                    fallbackMetadata = activeMetadata,
+                )
+            }
+        }
 
         widgetUpdater.update()
 
