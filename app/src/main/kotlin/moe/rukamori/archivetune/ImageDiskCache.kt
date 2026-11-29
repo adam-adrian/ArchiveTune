@@ -15,8 +15,11 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import okio.FileSystem
 import okio.Path
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.concurrent.withLock
 
 private const val DEFAULT_MAX_IMAGE_CACHE_SIZE_MB = 512
 private const val BYTES_PER_MEGABYTE = 1024L * 1024L
@@ -54,58 +57,149 @@ internal class LazyToggleableImageDiskCache(
     override val directory: Path,
     override val fileSystem: FileSystem = FileSystem.SYSTEM,
     initialConfig: ImageDiskCacheConfig,
-    private val trimOnFirstInit: Boolean,
+    trimOnFirstInit: Boolean,
     private val createDelegate: (Long) -> DiskCache,
     private val clearUnopenedDirectory: () -> Unit = {},
     private val measureUnopenedDirectory: () -> Long = { 0L },
     private val onCacheChanged: () -> Unit = {},
 ) : DiskCache {
-    private val lock = Any()
+    private class DelegateHolder(
+        val cache: DiskCache,
+        var activeLeases: Int = 0,
+        var retired: Boolean = false,
+    )
+
+    private val lock = ReentrantLock()
+    private val retiringFinished = lock.newCondition()
 
     @Volatile private var enabled: Boolean =
         initialConfig.policy == CachePolicy.ENABLED && initialConfig.maxSizeBytes > 0L
 
     @Volatile private var pendingMaxSizeBytes: Long = initialConfig.maxSizeBytes
 
-    @Volatile private var delegate: DiskCache? = null
-
     @Volatile private var isShutDown: Boolean = false
 
+    private var trimOnFirstInit: Boolean = trimOnFirstInit
     private var didStartupTrim: Boolean = false
+    private var pendingTrimOnNextInit: Boolean = false
+    private var currentHolder: DelegateHolder? = null
+    private var retiringHolder: DelegateHolder? = null
+    private var shuttingDownRetiring: Boolean = false
 
-    fun updateLimitMegabytes(maxImageCacheSizeMb: Int?) {
+    fun updateLimitMegabytes(maxImageCacheSizeMb: Int?) =
+        updateSettings(maxImageCacheSizeMb = maxImageCacheSizeMb, trimOnFirstInit = null)
+
+    fun updateSettings(
+        maxImageCacheSizeMb: Int?,
+        trimOnFirstInit: Boolean? = null,
+    ) {
         val config = resolveImageDiskCacheConfig(maxImageCacheSizeMb)
-        var didRecreateReset = false
-        synchronized(lock) {
-            enabled = config.policy == CachePolicy.ENABLED && config.maxSizeBytes > 0L
-            if (config.maxSizeBytes > 0L) {
-                pendingMaxSizeBytes = config.maxSizeBytes
-                val existing = delegate
-                if (existing != null && existing.maxSize != config.maxSizeBytes) {
-                    runCatching { existing.shutdown() }
-                    delegate = null
-                    didRecreateReset = true
+        var didChange = false
+        val toShutDown =
+            lock.withLock {
+                if (isShutDown) return
+                if (trimOnFirstInit != null) {
+                    this.trimOnFirstInit = trimOnFirstInit
+                    if (trimOnFirstInit && !didStartupTrim) {
+                        pendingTrimOnNextInit = true
+                    }
+                }
+                enabled = config.policy == CachePolicy.ENABLED && config.maxSizeBytes > 0L
+                val existing = currentHolder
+                if (config.maxSizeBytes > 0L) {
+                    if (config.maxSizeBytes < pendingMaxSizeBytes && config.maxSizeBytes < Long.MAX_VALUE) {
+                        pendingTrimOnNextInit = true
+                    }
+                    pendingMaxSizeBytes = config.maxSizeBytes
+                    val needsRecreate =
+                        existing != null &&
+                            (
+                                existing.cache.maxSize != config.maxSizeBytes ||
+                                    (pendingTrimOnNextInit && config.maxSizeBytes < Long.MAX_VALUE)
+                            )
+                    if (needsRecreate) {
+                        didChange = true
+                        retireCurrentLocked(existing)
+                    } else {
+                        null
+                    }
+                } else if (existing != null) {
+                    didChange = true
+                    retireCurrentLocked(existing)
+                } else {
+                    null
                 }
             }
+        if (toShutDown != null) {
+            finishRetiringShutdown(toShutDown)
         }
-        if (didRecreateReset) {
+        if (didChange) {
             onCacheChanged()
         }
     }
 
-    private fun ensureDelegate(): DiskCache? {
-        if (!enabled || isShutDown) return null
-        delegate?.let { return it }
+    private fun retireCurrentLocked(existing: DelegateHolder): DelegateHolder? {
+        existing.retired = true
+        currentHolder = null
+        retiringHolder = existing
+        return if (existing.activeLeases == 0 && !shuttingDownRetiring) {
+            shuttingDownRetiring = true
+            existing
+        } else {
+            null
+        }
+    }
+
+    private fun finishRetiringShutdown(holder: DelegateHolder) {
+        try {
+            runCatching { holder.cache.shutdown() }
+        } finally {
+            lock.withLock {
+                if (retiringHolder === holder) {
+                    retiringHolder = null
+                }
+                shuttingDownRetiring = false
+                retiringFinished.signalAll()
+            }
+        }
+    }
+
+    private fun releaseLease(holder: DelegateHolder) {
+        val toShutDown =
+            lock.withLock {
+                holder.activeLeases = (holder.activeLeases - 1).coerceAtLeast(0)
+                if (holder.retired && holder.activeLeases == 0 && retiringHolder === holder && !shuttingDownRetiring) {
+                    shuttingDownRetiring = true
+                    holder
+                } else {
+                    null
+                }
+            }
+        if (toShutDown != null) {
+            finishRetiringShutdown(toShutDown)
+        }
+    }
+
+    private fun acquireActiveLease(createIfMissing: Boolean): DelegateHolder? {
+        if (isShutDown || (createIfMissing && !enabled)) return null
         var didTrim = false
-        val createdDelegate =
-            synchronized(lock) {
-                if (!enabled || isShutDown) return null
-                delegate?.let { return it }
+        val holder =
+            lock.withLock {
+                if (isShutDown || (createIfMissing && !enabled)) return null
+                // Never open a second DiskCache in the same directory while a retired delegate is still draining/closing.
+                if (retiringHolder != null) return null
+                val active = currentHolder
+                if (active != null && !active.retired) {
+                    active.activeLeases++
+                    return@withLock active
+                }
+                if (!createIfMissing) return null
                 val limitBytes = pendingMaxSizeBytes
                 if (limitBytes <= 0L) return null
                 var created = createDelegate(limitBytes)
-                if (trimOnFirstInit && !didStartupTrim && limitBytes < Long.MAX_VALUE) {
+                if ((pendingTrimOnNextInit || (trimOnFirstInit && !didStartupTrim)) && limitBytes < Long.MAX_VALUE) {
                     didStartupTrim = true
+                    pendingTrimOnNextInit = false
                     val initialSize = runCatching { created.size }.getOrDefault(0L)
                     if (initialSize > limitBytes) {
                         runCatching { created.shutdown() }
@@ -113,36 +207,76 @@ internal class LazyToggleableImageDiskCache(
                         didTrim = true
                     }
                 }
-                delegate = created
-                created
+                DelegateHolder(cache = created, activeLeases = 1).also { currentHolder = it }
             }
         if (didTrim) {
             onCacheChanged()
         }
-        return createdDelegate
+        return holder
     }
 
     override val size: Long
-        get() =
-            synchronized(lock) {
-                delegate?.size ?: if (isShutDown) 0L else measureUnopenedDirectory()
+        get() {
+            val leased =
+                lock.withLock {
+                    while (shuttingDownRetiring) {
+                        retiringFinished.awaitUninterruptibly()
+                    }
+                    (currentHolder ?: retiringHolder)?.also { it.activeLeases++ }
+                        ?: return if (isShutDown) 0L else measureUnopenedDirectory()
+                }
+            return try {
+                leased.cache.size
+            } finally {
+                releaseLease(leased)
             }
+        }
 
     override val maxSize: Long
-        get() = if (!enabled) 0L else (delegate?.maxSize ?: pendingMaxSizeBytes)
+        get() =
+            lock.withLock {
+                if (!enabled) 0L else (currentHolder?.cache?.maxSize ?: pendingMaxSizeBytes)
+            }
 
-    override fun openSnapshot(key: String): DiskCache.Snapshot? =
-        if (!enabled) null else ensureDelegate()?.openSnapshot(key)?.let(::NotifyingSnapshot)
+    override fun openSnapshot(key: String): DiskCache.Snapshot? {
+        val holder = acquireActiveLease(createIfMissing = true) ?: return null
+        val snapshot =
+            try {
+                holder.cache.openSnapshot(key)
+            } catch (throwable: Throwable) {
+                releaseLease(holder)
+                throw throwable
+            }
+        if (snapshot == null) {
+            releaseLease(holder)
+            return null
+        }
+        return NotifyingSnapshot(holder, snapshot)
+    }
 
-    override fun openEditor(key: String): DiskCache.Editor? =
-        if (!enabled) null else ensureDelegate()?.openEditor(key)?.let(::NotifyingEditor)
+    override fun openEditor(key: String): DiskCache.Editor? {
+        val holder = acquireActiveLease(createIfMissing = true) ?: return null
+        val editor =
+            try {
+                holder.cache.openEditor(key)
+            } catch (throwable: Throwable) {
+                releaseLease(holder)
+                throw throwable
+            }
+        if (editor == null) {
+            releaseLease(holder)
+            return null
+        }
+        return NotifyingEditor(holder, editor)
+    }
 
     override fun remove(key: String): Boolean {
+        val holder = acquireActiveLease(createIfMissing = enabled) ?: return false
         val removed =
-            if (!enabled) {
-                delegate?.remove(key) ?: false
-            } else {
-                ensureDelegate()?.remove(key) ?: false
+            try {
+                holder.cache.remove(key)
+            } finally {
+                releaseLease(holder)
             }
         if (removed) {
             onCacheChanged()
@@ -151,30 +285,54 @@ internal class LazyToggleableImageDiskCache(
     }
 
     override fun clear() {
-        val existing =
-            synchronized(lock) {
-                val current = delegate
-                if (current == null) {
-                    clearUnopenedDirectory()
+        val leased =
+            lock.withLock {
+                while (shuttingDownRetiring) {
+                    retiringFinished.awaitUninterruptibly()
                 }
-                current
+                val target = currentHolder ?: retiringHolder
+                if (target != null) {
+                    target.activeLeases++
+                    target
+                } else {
+                    clearUnopenedDirectory()
+                    null
+                }
             }
-        existing?.clear()
+        if (leased != null) {
+            try {
+                leased.cache.clear()
+            } finally {
+                releaseLease(leased)
+            }
+        }
         onCacheChanged()
     }
 
     override fun shutdown() {
-        val existing =
-            synchronized(lock) {
+        val toShutDown =
+            lock.withLock {
                 isShutDown = true
-                delegate.also { delegate = null }
+                enabled = false
+                currentHolder?.let(::retireCurrentLocked)
             }
-        existing?.shutdown()
+        if (toShutDown != null) {
+            finishRetiringShutdown(toShutDown)
+        }
     }
 
     private inner class NotifyingEditor(
+        private val holder: DelegateHolder,
         private val delegate: DiskCache.Editor,
     ) : DiskCache.Editor {
+        private val released = AtomicBoolean(false)
+
+        private fun releaseOnce() {
+            if (released.compareAndSet(false, true)) {
+                releaseLease(holder)
+            }
+        }
+
         override val metadata: Path
             get() = delegate.metadata
 
@@ -182,24 +340,55 @@ internal class LazyToggleableImageDiskCache(
             get() = delegate.data
 
         override fun commit() {
-            delegate.commit()
+            try {
+                delegate.commit()
+            } finally {
+                releaseOnce()
+            }
             onCacheChanged()
         }
 
         override fun commitAndOpenSnapshot(): DiskCache.Snapshot? {
-            val snapshot = delegate.commitAndOpenSnapshot()
+            val snapshot =
+                try {
+                    delegate.commitAndOpenSnapshot()
+                } catch (throwable: Throwable) {
+                    releaseOnce()
+                    throw throwable
+                }
             onCacheChanged()
-            return snapshot?.let(::NotifyingSnapshot)
+            if (snapshot == null) {
+                releaseOnce()
+                return null
+            }
+            return if (released.compareAndSet(false, true)) {
+                NotifyingSnapshot(holder, snapshot)
+            } else {
+                snapshot
+            }
         }
 
         override fun abort() {
-            delegate.abort()
+            try {
+                delegate.abort()
+            } finally {
+                releaseOnce()
+            }
         }
     }
 
     private inner class NotifyingSnapshot(
+        private val holder: DelegateHolder,
         private val delegate: DiskCache.Snapshot,
     ) : DiskCache.Snapshot {
+        private val released = AtomicBoolean(false)
+
+        private fun releaseOnce() {
+            if (released.compareAndSet(false, true)) {
+                releaseLease(holder)
+            }
+        }
+
         override val metadata: Path
             get() = delegate.metadata
 
@@ -207,10 +396,30 @@ internal class LazyToggleableImageDiskCache(
             get() = delegate.data
 
         override fun close() {
-            delegate.close()
+            try {
+                delegate.close()
+            } finally {
+                releaseOnce()
+            }
         }
 
-        override fun closeAndOpenEditor(): DiskCache.Editor? =
-            delegate.closeAndOpenEditor()?.let(::NotifyingEditor)
+        override fun closeAndOpenEditor(): DiskCache.Editor? {
+            val editor =
+                try {
+                    delegate.closeAndOpenEditor()
+                } catch (throwable: Throwable) {
+                    releaseOnce()
+                    throw throwable
+                }
+            if (editor == null) {
+                releaseOnce()
+                return null
+            }
+            return if (released.compareAndSet(false, true)) {
+                NotifyingEditor(holder, editor)
+            } else {
+                editor
+            }
+        }
     }
 }

@@ -116,7 +116,9 @@ class App :
 
     @Volatile private var latestMaxImageCacheSizeMb: Int? = null
 
-    @Volatile private var hasCollectedMaxImageCacheSize: Boolean = false
+    @Volatile private var latestSmartTrimmerEnabled: Boolean = false
+
+    @Volatile private var hasCollectedImageCachePrefs: Boolean = false
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
@@ -414,20 +416,22 @@ class App :
         }
         applicationScope.launch(Dispatchers.IO) {
             dataStore.data
-                .map { prefs -> prefs[MaxImageCacheSizeKey] }
+                .map { prefs -> prefs[MaxImageCacheSizeKey] to (prefs[SmartTrimmerKey] ?: false) }
                 .distinctUntilChanged()
-                .collect { maxImageCacheSizeMb ->
+                .collect { (maxImageCacheSizeMb, smartTrimmerEnabled) ->
                     latestMaxImageCacheSizeMb = maxImageCacheSizeMb
-                    hasCollectedMaxImageCacheSize = true
-                    imageDiskCache?.updateLimitMegabytes(maxImageCacheSizeMb)
+                    latestSmartTrimmerEnabled = smartTrimmerEnabled
+                    hasCollectedImageCachePrefs = true
+                    imageDiskCache?.updateSettings(maxImageCacheSizeMb, smartTrimmerEnabled)
                 }
         }
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
-        val smartTrimmer = dataStore[SmartTrimmerKey] ?: false
+        val smartTrimmer =
+            if (hasCollectedImageCachePrefs) latestSmartTrimmerEnabled else (dataStore[SmartTrimmerKey] ?: false)
         val initialMaxImageCacheSizeMb =
-            if (hasCollectedMaxImageCacheSize) latestMaxImageCacheSizeMb else dataStore[MaxImageCacheSizeKey]
+            if (hasCollectedImageCachePrefs) latestMaxImageCacheSizeMb else dataStore[MaxImageCacheSizeKey]
         val imageCacheConfig = resolveImageDiskCacheConfig(initialMaxImageCacheSizeMb)
         val cacheDir = StorageLocationRepository.cacheDirectory(this, StorageFolderKind.IMAGE_CACHE)
 
@@ -461,8 +465,8 @@ class App :
                 },
             )
         imageDiskCache = diskCache
-        if (hasCollectedMaxImageCacheSize) {
-            diskCache.updateLimitMegabytes(latestMaxImageCacheSizeMb)
+        if (hasCollectedImageCachePrefs) {
+            diskCache.updateSettings(latestMaxImageCacheSizeMb, latestSmartTrimmerEnabled)
         }
 
         return ImageLoader

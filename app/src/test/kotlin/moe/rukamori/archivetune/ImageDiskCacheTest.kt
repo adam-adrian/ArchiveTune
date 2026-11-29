@@ -18,6 +18,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class ImageDiskCacheTest {
     @Test
@@ -111,9 +115,11 @@ class ImageDiskCacheTest {
     }
 
     @Test
-    fun liveTogglePositiveToZeroDisablesReadsWritesWhileStillAllowingClearWithoutDuplicateDelegate() {
+    fun liveTogglePositiveToZeroDisablesReadsWritesRetiresDelegateAndClearsDirectoryCleanly() {
         val cacheDir = "/virtual/coil".toPath()
         val delegates = mutableListOf<FakeDiskCache>()
+        var unopenedSize = 4_096L
+        var unopenedClears = 0
 
         val cache =
             LazyToggleableImageDiskCache(
@@ -121,8 +127,13 @@ class ImageDiskCacheTest {
                 initialConfig = resolveImageDiskCacheConfig(512),
                 trimOnFirstInit = false,
                 createDelegate = { limit ->
-                    FakeDiskCache(directory = cacheDir, maxSize = limit, initialSize = 4_096L).also(delegates::add)
+                    FakeDiskCache(directory = cacheDir, maxSize = limit, initialSize = unopenedSize).also(delegates::add)
                 },
+                clearUnopenedDirectory = {
+                    unopenedClears++
+                    unopenedSize = 0L
+                },
+                measureUnopenedDirectory = { unopenedSize },
             )
 
         cache.openEditor("cover-1")?.commit()
@@ -133,18 +144,20 @@ class ImageDiskCacheTest {
 
         cache.updateLimitMegabytes(0)
         assertEquals(0L, cache.maxSize)
+        assertEquals(1, delegates[0].shutdownCalls)
         assertNull(cache.openSnapshot("cover-1"))
         assertNull(cache.openEditor("cover-2"))
 
         cache.clear()
-        assertEquals(1, delegates.single().clearCalls)
+        assertEquals(1, unopenedClears)
+        assertEquals(0, delegates[0].clearCalls)
         assertEquals(0L, cache.size)
 
         cache.updateLimitMegabytes(512)
         val editor2 = cache.openEditor("cover-2")
         assertNotNull(editor2)
         editor2?.commit()
-        assertEquals(1, delegates.size)
+        assertEquals(2, delegates.size)
     }
 
     @Test
@@ -430,16 +443,175 @@ class ImageDiskCacheTest {
         assertEquals(3, delegates.size)
         assertEquals(Long.MAX_VALUE, delegates[2].maxSize)
 
-        // Unlimited -> 0 -> 128 shuts down previous delegate when enabling at 128 MB
+        // Unlimited -> 0 retires active delegate cleanly; re-enabling 128 MB lazily opens a fresh delegate
         cache.updateLimitMegabytes(0)
         assertEquals(0L, cache.maxSize)
-        assertEquals(0, delegates[2].shutdownCalls)
+        assertEquals(1, delegates[2].shutdownCalls)
         cache.updateLimitMegabytes(128)
         assertEquals(1, delegates[2].shutdownCalls)
         assertEquals(128L * mib, cache.maxSize)
         cache.openEditor("cover-4")?.commit()
         assertEquals(4, delegates.size)
         assertEquals(128L * mib, delegates[3].maxSize)
+    }
+
+    @Test
+    fun liveLimitChangeDefersShutdownUntilActiveEditorAndSnapshotFinish() {
+        val cacheDir = "/virtual/coil".toPath()
+        val delegates = mutableListOf<FakeDiskCache>()
+        val cache =
+            LazyToggleableImageDiskCache(
+                directory = cacheDir,
+                initialConfig = resolveImageDiskCacheConfig(512),
+                trimOnFirstInit = false,
+                createDelegate = { limit ->
+                    FakeDiskCache(directory = cacheDir, maxSize = limit).also(delegates::add)
+                },
+            )
+
+        val editor = cache.openEditor("cover-1")
+        assertNotNull(editor)
+        assertEquals(1, delegates.size)
+
+        cache.updateLimitMegabytes(128)
+        assertEquals(0, delegates[0].shutdownCalls)
+
+        // While retired delegate is still leased, new callers get null instead of opening a concurrent delegate
+        assertNull(cache.openSnapshot("cover-2"))
+        assertNull(cache.openEditor("cover-2"))
+        assertEquals(1, delegates.size)
+
+        // Active editor still commits cleanly and transfers lease to returned snapshot
+        val snapshot = editor!!.commitAndOpenSnapshot()
+        assertNotNull(snapshot)
+        assertEquals(0, delegates[0].shutdownCalls)
+
+        // Only after final snapshot closes does retired delegate shut down
+        snapshot!!.close()
+        assertEquals(1, delegates[0].shutdownCalls)
+
+        // Next access lazily creates fresh 128 MB delegate
+        cache.openEditor("cover-3")?.commit()
+        assertEquals(2, delegates.size)
+        assertEquals(128L * 1024L * 1024L, delegates[1].maxSize)
+    }
+
+    @Test
+    fun liveLimitReductionTrimsOnNextOpenWhenExistingSizeExceedsNewLimit() {
+        val cacheDir = "/virtual/coil".toPath()
+        val mib = 1024L * 1024L
+        val delegates = mutableListOf<FakeDiskCache>()
+        val cache =
+            LazyToggleableImageDiskCache(
+                directory = cacheDir,
+                initialConfig = resolveImageDiskCacheConfig(512),
+                trimOnFirstInit = false,
+                createDelegate = { limit ->
+                    val initialSize = if (delegates.size <= 1) 25L * mib else 8L * mib
+                    FakeDiskCache(directory = cacheDir, maxSize = limit, initialSize = initialSize).also(delegates::add)
+                },
+            )
+
+        cache.openEditor("cover-1")?.commit()
+        assertEquals(1, delegates.size)
+
+        cache.updateLimitMegabytes(10)
+        assertEquals(1, delegates[0].shutdownCalls)
+
+        cache.openSnapshot("cover-1")
+        assertEquals(3, delegates.size)
+        assertEquals(1, delegates[1].shutdownCalls)
+        assertEquals(0, delegates[2].shutdownCalls)
+        assertEquals(10L * mib, delegates[2].maxSize)
+    }
+
+    @Test
+    fun concurrentClearAndLimitChangeDoNotCloseDelegateUnderActiveClear() {
+        val cacheDir = "/virtual/coil".toPath()
+        val enteredClear = CountDownLatch(1)
+        val allowClearFinish = CountDownLatch(1)
+        val shutdownCompleted = AtomicInteger(0)
+        val secondCreateSawCompletedShutdown = AtomicInteger(-1)
+        val delegates = mutableListOf<FakeDiskCache>()
+
+        val cache =
+            LazyToggleableImageDiskCache(
+                directory = cacheDir,
+                initialConfig = resolveImageDiskCacheConfig(512),
+                trimOnFirstInit = false,
+                createDelegate = { limit ->
+                    if (delegates.isNotEmpty()) {
+                        secondCreateSawCompletedShutdown.set(shutdownCompleted.get())
+                    }
+                    FakeDiskCache(
+                        directory = cacheDir,
+                        maxSize = limit,
+                        onClear = {
+                            enteredClear.countDown()
+                            assertTrue(allowClearFinish.await(5, TimeUnit.SECONDS))
+                        },
+                        onShutdown = {
+                            shutdownCompleted.set(1)
+                        },
+                    ).also(delegates::add)
+                },
+            )
+
+        cache.openEditor("cover-1")?.commit()
+        assertEquals(1, delegates.size)
+
+        val clearError = AtomicReference<Throwable?>()
+        val clearThread =
+            Thread {
+                try {
+                    cache.clear()
+                } catch (throwable: Throwable) {
+                    clearError.set(throwable)
+                }
+            }
+        clearThread.start()
+        assertTrue(enteredClear.await(5, TimeUnit.SECONDS))
+
+        // Retiring while clear() is in flight must not shut down delegate or allow a second instance yet
+        cache.updateLimitMegabytes(128)
+        assertEquals(0, delegates[0].shutdownCalls)
+        assertNull(cache.openEditor("cover-2"))
+        assertEquals(1, delegates.size)
+
+        allowClearFinish.countDown()
+        clearThread.join(5_000)
+        assertNull(clearError.get())
+        assertEquals(1, delegates[0].clearCalls)
+        assertEquals(1, delegates[0].shutdownCalls)
+        assertEquals(1, shutdownCompleted.get())
+
+        cache.openEditor("cover-3")?.commit()
+        assertEquals(2, delegates.size)
+        assertEquals(1, secondCreateSawCompletedShutdown.get())
+    }
+
+    @Test
+    fun coldStartSmartTrimmerUpdateEnablesTrimBeforeFirstOpen() {
+        val cacheDir = "/virtual/coil".toPath()
+        val limitBytes = 10L * 1024L * 1024L
+        val delegates = mutableListOf<FakeDiskCache>()
+
+        val cache =
+            LazyToggleableImageDiskCache(
+                directory = cacheDir,
+                initialConfig = resolveImageDiskCacheConfig(null),
+                trimOnFirstInit = false,
+                createDelegate = { limit ->
+                    val size = if (delegates.isEmpty()) limitBytes + 1_024L else limitBytes - 512L
+                    FakeDiskCache(directory = cacheDir, maxSize = limit, initialSize = size).also(delegates::add)
+                },
+            )
+
+        cache.updateSettings(maxImageCacheSizeMb = 10, trimOnFirstInit = true)
+        cache.openSnapshot("probe")
+        assertEquals(2, delegates.size)
+        assertEquals(1, delegates[0].shutdownCalls)
+        assertEquals(0, delegates[1].shutdownCalls)
     }
 
     @Test
@@ -492,24 +664,40 @@ class ImageDiskCacheTest {
         override val directory: Path,
         override val maxSize: Long,
         initialSize: Long = 0L,
+        private val onClear: () -> Unit = {},
+        private val onShutdown: () -> Unit = {},
     ) : DiskCache {
         override val fileSystem: FileSystem = FileSystem.SYSTEM
         private val entries = linkedSetOf<String>()
         private var currentSize: Long = initialSize
+        @Volatile private var closed = false
         var clearCalls: Int = 0
             private set
         var shutdownCalls: Int = 0
             private set
 
+        private fun checkNotClosed() {
+            check(!closed) { "cache is closed" }
+        }
+
         override val size: Long
-            get() = currentSize
+            get() {
+                checkNotClosed()
+                return currentSize
+            }
 
-        override fun openSnapshot(key: String): DiskCache.Snapshot? =
-            if (key in entries) FakeSnapshot(key) else null
+        override fun openSnapshot(key: String): DiskCache.Snapshot? {
+            checkNotClosed()
+            return if (key in entries) FakeSnapshot(key) else null
+        }
 
-        override fun openEditor(key: String): DiskCache.Editor? = FakeEditor(key)
+        override fun openEditor(key: String): DiskCache.Editor? {
+            checkNotClosed()
+            return FakeEditor(key)
+        }
 
         override fun remove(key: String): Boolean {
+            checkNotClosed()
             val removed = entries.remove(key)
             if (removed && entries.isEmpty()) {
                 currentSize = 0L
@@ -518,13 +706,17 @@ class ImageDiskCacheTest {
         }
 
         override fun clear() {
+            checkNotClosed()
+            onClear()
             clearCalls++
             entries.clear()
             currentSize = 0L
         }
 
         override fun shutdown() {
+            closed = true
             shutdownCalls++
+            onShutdown()
         }
 
         private inner class FakeSnapshot(
@@ -533,9 +725,14 @@ class ImageDiskCacheTest {
             override val metadata: Path = "$directory/$key.meta".toPath()
             override val data: Path = "$directory/$key.data".toPath()
 
-            override fun close() = Unit
+            override fun close() {
+                checkNotClosed()
+            }
 
-            override fun closeAndOpenEditor(): DiskCache.Editor = FakeEditor(key)
+            override fun closeAndOpenEditor(): DiskCache.Editor {
+                checkNotClosed()
+                return FakeEditor(key)
+            }
         }
 
         private inner class FakeEditor(
@@ -545,6 +742,7 @@ class ImageDiskCacheTest {
             override val data: Path = "$directory/$key.data".toPath()
 
             override fun commit() {
+                checkNotClosed()
                 entries += key
                 if (currentSize == 0L) {
                     currentSize = 1_024L
@@ -556,7 +754,9 @@ class ImageDiskCacheTest {
                 return FakeSnapshot(key)
             }
 
-            override fun abort() = Unit
+            override fun abort() {
+                checkNotClosed()
+            }
         }
     }
 }
