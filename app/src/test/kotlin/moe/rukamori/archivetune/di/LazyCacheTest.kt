@@ -11,6 +11,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.CacheSpan
 import moe.rukamori.archivetune.cache.FakeCache
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -124,6 +125,7 @@ class LazyCacheTest {
     fun releaseClearsDelegateAndInvokesReleaseOutsideLock() {
         val enteredRelease = CountDownLatch(1)
         val allowReleaseReturn = CountDownLatch(1)
+        val releaseCompleted = AtomicInteger(0)
         val releaseCalls = AtomicInteger(0)
 
         val delegate =
@@ -132,6 +134,7 @@ class LazyCacheTest {
                     releaseCalls.incrementAndGet()
                     enteredRelease.countDown()
                     assertTrue(allowReleaseReturn.await(5, TimeUnit.SECONDS))
+                    releaseCompleted.set(1)
                 }
             }
 
@@ -151,13 +154,33 @@ class LazyCacheTest {
 
         assertTrue(enteredRelease.await(5, TimeUnit.SECONDS))
 
-        // Second release must return immediately without blocking on the first delegate.release()
-        lazyCache.release()
+        // Concurrent second release waits until first delegate.release() completes so folder unlock has finished
+        val secondReleaseSawCompleted = AtomicInteger(-1)
+        val secondReleaseFinished = CountDownLatch(1)
+        val secondReleaseError = AtomicReference<Throwable?>()
+        val secondReleaseThread =
+            Thread {
+                try {
+                    lazyCache.release()
+                    secondReleaseSawCompleted.set(releaseCompleted.get())
+                } catch (throwable: Throwable) {
+                    secondReleaseError.set(throwable)
+                } finally {
+                    secondReleaseFinished.countDown()
+                }
+            }
+        secondReleaseThread.start()
+
+        assertFalse(secondReleaseFinished.await(50, TimeUnit.MILLISECONDS))
 
         allowReleaseReturn.countDown()
         firstReleaseThread.join(5_000)
+        secondReleaseThread.join(5_000)
         assertTrue(!firstReleaseThread.isAlive)
+        assertTrue(!secondReleaseThread.isAlive)
         assertNull(firstReleaseError.get())
+        assertNull(secondReleaseError.get())
+        assertEquals(1, secondReleaseSawCompleted.get())
         assertEquals(1, releaseCalls.get())
     }
 

@@ -204,6 +204,9 @@ internal class LazyCache<T : Cache>(
     override fun release() {
         val released =
             lock.withLock {
+                while (releasing) {
+                    releaseFinished.awaitUninterruptibly()
+                }
                 val existing = cache ?: return
                 cache = null
                 releasing = true
