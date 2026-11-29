@@ -112,6 +112,11 @@ internal fun shouldHoldPendingCrossfadeReservation(
     (durationMs == C.TIME_UNSET || durationMs <= 0L) &&
         playbackState == Player.STATE_BUFFERING
 
+internal fun resolveCrossfadeOutgoingSawReadyMediaId(
+    @Player.State playbackState: Int,
+    currentMediaId: String?,
+): String? = currentMediaId?.takeIf { playbackState == Player.STATE_READY && it.isNotEmpty() }
+
 internal fun shouldAbortDeferredCrossfadeOnBuffering(
     @Player.State playbackState: Int,
     sawReadyMediaId: String?,
@@ -664,10 +669,10 @@ internal class CrossfadeHandler(
         next.volume = 0f
         next.playWhenReady = false
         loadQueue(next, source, plan)
-        next.prepare()
         incoming = next
         incomingPlan = plan
         onProtectedMediaChanged()
+        next.prepare()
     }
 
     private fun start(plan: CrossfadePlan) {

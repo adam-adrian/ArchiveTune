@@ -3117,7 +3117,11 @@ class MusicService :
     }
 
     private fun onCrossfadeFinished() {
-        crossfadeOutgoingSawReadyMediaId = null
+        crossfadeOutgoingSawReadyMediaId =
+            resolveCrossfadeOutgoingSawReadyMediaId(
+                playbackState = localPlayer.playbackState,
+                currentMediaId = localPlayer.currentMediaItem?.mediaId,
+            )
         applyEffectiveVolumeImmediately()
         updateAudiblePlaybackRecovery()
         scheduleCrossfade()
@@ -7242,7 +7246,11 @@ class MusicService :
         }
 
         crossfadeSuppressedMediaId = null
-        crossfadeOutgoingSawReadyMediaId = null
+        crossfadeOutgoingSawReadyMediaId =
+            resolveCrossfadeOutgoingSawReadyMediaId(
+                playbackState = localPlayer.playbackState,
+                currentMediaId = localPlayer.currentMediaItem?.mediaId,
+            )
 
         beginHistorySession(mediaItem?.mediaId, forceNew = true)
 
@@ -7433,7 +7441,11 @@ class MusicService :
                 onInfiniteQueueEnabled()
             }
         } else if (playbackState == Player.STATE_READY) {
-            crossfadeOutgoingSawReadyMediaId = localPlayer.currentMediaItem?.mediaId
+            crossfadeOutgoingSawReadyMediaId =
+                resolveCrossfadeOutgoingSawReadyMediaId(
+                    playbackState = playbackState,
+                    currentMediaId = localPlayer.currentMediaItem?.mediaId,
+                )
             scheduleCrossfade()
         } else if (playbackState == Player.STATE_BUFFERING) {
             val currentMediaId = localPlayer.currentMediaItem?.mediaId
@@ -7818,6 +7830,7 @@ class MusicService :
         val isSeekDiscontinuity =
             reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
         if (isSeekDiscontinuity) {
+            crossfadeOutgoingSawReadyMediaId = null
             crossfadeHandler?.finishFade()
         }
         scheduleCrossfade()

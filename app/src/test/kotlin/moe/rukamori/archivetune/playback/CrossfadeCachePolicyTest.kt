@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -537,6 +538,54 @@ class CrossfadeCachePolicyTest {
         capturedListener?.invoke()
         dispatched.forEach { it() }
         assertEquals(0, delegate.prepareCalls)
+    }
+
+    @Test
+    fun resolveCrossfadeOutgoingSawReadyMediaId_preservesReadyGuardAcrossCrossfadeAndGaplessTransitions() {
+        val nextSawReady = resolveCrossfadeOutgoingSawReadyMediaId(Player.STATE_READY, "song-b")
+        assertEquals("song-b", nextSawReady)
+        assertTrue(
+            shouldAbortDeferredCrossfadeOnBuffering(
+                playbackState = Player.STATE_BUFFERING,
+                sawReadyMediaId = nextSawReady,
+                currentMediaId = "song-b",
+                hasDeferredPrepare = true,
+            ),
+        )
+
+        assertNull(resolveCrossfadeOutgoingSawReadyMediaId(Player.STATE_BUFFERING, "song-b"))
+        assertNull(resolveCrossfadeOutgoingSawReadyMediaId(Player.STATE_IDLE, "song-b"))
+        assertNull(resolveCrossfadeOutgoingSawReadyMediaId(Player.STATE_ENDED, "song-b"))
+        assertNull(resolveCrossfadeOutgoingSawReadyMediaId(Player.STATE_READY, null))
+        assertNull(resolveCrossfadeOutgoingSawReadyMediaId(Player.STATE_READY, ""))
+    }
+
+    @Test
+    fun inTrackSeekDiscontinuityClearsReadyGuardBeforeTransientBufferingAndRearmsOnReady() {
+        var sawReady = resolveCrossfadeOutgoingSawReadyMediaId(Player.STATE_READY, "song-a")
+        assertEquals("song-a", sawReady)
+
+        // Seek discontinuity runs synchronously before transient STATE_BUFFERING on ExoPlayerImpl.seekTo()
+        sawReady = null
+        assertFalse(
+            shouldAbortDeferredCrossfadeOnBuffering(
+                playbackState = Player.STATE_BUFFERING,
+                sawReadyMediaId = sawReady,
+                currentMediaId = "song-a",
+                hasDeferredPrepare = true,
+            ),
+        )
+
+        // Re-armed once post-seek playback returns to STATE_READY; genuine early EOF later still aborts cleanly
+        sawReady = resolveCrossfadeOutgoingSawReadyMediaId(Player.STATE_READY, "song-a")
+        assertTrue(
+            shouldAbortDeferredCrossfadeOnBuffering(
+                playbackState = Player.STATE_BUFFERING,
+                sawReadyMediaId = sawReady,
+                currentMediaId = "song-a",
+                hasDeferredPrepare = true,
+            ),
+        )
     }
 
     private class RecordingMediaPeriodCallback : MediaPeriod.Callback {
