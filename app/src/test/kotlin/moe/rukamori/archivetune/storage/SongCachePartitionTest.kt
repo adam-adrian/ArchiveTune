@@ -150,6 +150,18 @@ class SongCachePartitionTest {
         )
     }
 
+    private fun FakeCache.setExpectedSegments(
+        manifestKey: String,
+        suffixes: List<String>,
+    ) {
+        applyContentMetadataMutations(
+            manifestKey,
+            ContentMetadataMutations().apply {
+                set(MODULE_EXPECTED_SEGMENT_KEYS_METADATA_KEY, suffixes.joinToString(","))
+            },
+        )
+    }
+
     @Test
     fun protectedModuleKeyProtectsProgressiveAndSegmentedKeysWhileKeepingInactiveModuleKeysClearable() {
         val cache = FakeCache()
@@ -181,5 +193,176 @@ class SongCachePartitionTest {
         assertFalse(isSongCacheKeyClearablePartial(cache, "$activeModule:seg-0", setOf(activeModule)))
         assertTrue(isSongCacheKeyClearablePartial(cache, "module:active019:seg-0", setOf(activeModule)))
         assertTrue(isSongCacheKeyClearablePartial(cache, staleModule, setOf(activeModule)))
+    }
+
+    @Test
+    fun partialHlsVodFamily_classifiesCompletedManifestAndSegmentsAsClearablePartialInAnyDeleteOrder() {
+        val root = "module:hls01"
+        val manifestKey = "$root:manifest"
+        val seg1Key = "$root:seg1"
+        val seg2Key = "$root:seg2"
+
+        fun createPartialFamilyCache(): FakeCache =
+            FakeCache().apply {
+                putSpan(manifestKey, 0L, 200L)
+                setContentLength(manifestKey, 200L)
+                setExpectedSegments(manifestKey, listOf("seg1", "seg2", "seg3"))
+
+                putSpan(seg1Key, 0L, 1_000L)
+                setContentLength(seg1Key, 1_000L)
+
+                putSpan(seg2Key, 0L, 1_500L)
+                setContentLength(seg2Key, 1_500L)
+            }
+
+        val cacheManifestFirst = createPartialFamilyCache()
+        val breakdown = inspectSongCache(cacheManifestFirst)
+
+        assertEquals(0L, breakdown.completeBytes)
+        assertEquals(2_700L, breakdown.partialBytes)
+        assertEquals(2_700L, breakdown.clearablePartialBytes)
+        assertEquals(setOf(manifestKey, seg1Key, seg2Key), breakdown.clearablePartialKeys.toSet())
+
+        // Deleting manifest first must still leave completed segments clearable as part of the partial family.
+        assertTrue(isSongCacheKeyClearablePartial(cacheManifestFirst, manifestKey))
+        cacheManifestFirst.removeResource(manifestKey)
+        assertTrue(isSongCacheKeyClearablePartial(cacheManifestFirst, seg1Key))
+        cacheManifestFirst.removeResource(seg1Key)
+        assertTrue(isSongCacheKeyClearablePartial(cacheManifestFirst, seg2Key))
+
+        // Deleting segments first must still keep the manifest clearable.
+        val cacheSegmentsFirst = createPartialFamilyCache()
+        assertTrue(isSongCacheKeyClearablePartial(cacheSegmentsFirst, seg1Key))
+        cacheSegmentsFirst.removeResource(seg1Key)
+        assertTrue(isSongCacheKeyClearablePartial(cacheSegmentsFirst, seg2Key))
+        cacheSegmentsFirst.removeResource(seg2Key)
+        assertTrue(isSongCacheKeyClearablePartial(cacheSegmentsFirst, manifestKey))
+    }
+
+    @Test
+    fun completeHlsVodFamily_countsTowardCompleteBytesAndFlipsBackToPartialOnEvictionOrIncompleteSegment() {
+        val root = "module:hls02"
+        val manifestKey = "$root:manifest"
+        val seg1Key = "$root:seg1"
+        val seg2Key = "$root:seg2"
+        val cache = FakeCache()
+
+        cache.putSpan(manifestKey, 0L, 200L)
+        cache.setContentLength(manifestKey, 200L)
+        cache.setExpectedSegments(manifestKey, listOf("seg1", "seg2"))
+
+        cache.putSpan(seg1Key, 0L, 1_000L)
+        cache.setContentLength(seg1Key, 1_000L)
+
+        // While seg2 is partially cached, the entire family is partial.
+        cache.putSpan(seg2Key, 0L, 500L)
+        cache.setContentLength(seg2Key, 1_000L)
+        assertEquals(1_700L, inspectSongCache(cache).partialBytes)
+        assertTrue(isSongCacheKeyClearablePartial(cache, manifestKey))
+        assertTrue(isSongCacheKeyClearablePartial(cache, seg1Key))
+        assertTrue(isSongCacheKeyClearablePartial(cache, seg2Key))
+
+        // Completing seg2 moves the whole family into completeBytes and rejects partial deletion (TOCTOU safe).
+        cache.putSpan(seg2Key, 500L, 500L)
+        val completeBreakdown = inspectSongCache(cache)
+        assertEquals(2_200L, completeBreakdown.completeBytes)
+        assertEquals(0L, completeBreakdown.partialBytes)
+        assertEquals(0L, completeBreakdown.clearablePartialBytes)
+        assertTrue(completeBreakdown.clearablePartialKeys.isEmpty())
+        assertFalse(isSongCacheKeyClearablePartial(cache, manifestKey))
+        assertFalse(isSongCacheKeyClearablePartial(cache, seg1Key))
+        assertFalse(isSongCacheKeyClearablePartial(cache, seg2Key))
+
+        // Evicting one expected segment flips the remaining complete family back to partial.
+        cache.removeResource(seg2Key)
+        val evictedBreakdown = inspectSongCache(cache)
+        assertEquals(0L, evictedBreakdown.completeBytes)
+        assertEquals(1_200L, evictedBreakdown.partialBytes)
+        assertEquals(1_200L, evictedBreakdown.clearablePartialBytes)
+        assertEquals(setOf(manifestKey, seg1Key), evictedBreakdown.clearablePartialKeys.toSet())
+    }
+
+    @Test
+    fun segmentedFamilyWithoutExpectedMetadataOrMalformedMetadata_staysConservativelyPartial() {
+        val cache = FakeCache()
+        val dashRoot = "module:dash01"
+        cache.putSpan("$dashRoot:manifest", 0L, 300L)
+        cache.setContentLength("$dashRoot:manifest", 300L)
+        cache.putSpan("$dashRoot:seg1", 0L, 900L)
+        cache.setContentLength("$dashRoot:seg1", 900L)
+
+        val badMetaRoot = "module:badmeta01"
+        cache.putSpan("$badMetaRoot:manifest", 0L, 150L)
+        cache.setContentLength("$badMetaRoot:manifest", 150L)
+        cache.applyContentMetadataMutations(
+            "$badMetaRoot:manifest",
+            ContentMetadataMutations().apply {
+                set(MODULE_EXPECTED_SEGMENT_KEYS_METADATA_KEY, "seg1,bad:key")
+            },
+        )
+        cache.putSpan("$badMetaRoot:seg1", 0L, 450L)
+        cache.setContentLength("$badMetaRoot:seg1", 450L)
+
+        // Progressive module key remains complete independently of segmented family rules.
+        val progressiveKey = "module:prog01"
+        cache.putSpan(progressiveKey, 0L, 2_000L)
+        cache.setContentLength(progressiveKey, 2_000L)
+
+        val breakdown = inspectSongCache(cache)
+
+        assertEquals(2_000L, breakdown.completeBytes)
+        assertEquals(1_800L, breakdown.partialBytes)
+        assertEquals(1_800L, breakdown.clearablePartialBytes)
+        assertEquals(
+            setOf("$dashRoot:manifest", "$dashRoot:seg1", "$badMetaRoot:manifest", "$badMetaRoot:seg1"),
+            breakdown.clearablePartialKeys.toSet(),
+        )
+        assertFalse(isSongCacheKeyClearablePartial(cache, progressiveKey))
+        assertTrue(isSongCacheKeyClearablePartial(cache, "$dashRoot:seg1"))
+        assertTrue(isSongCacheKeyClearablePartial(cache, "$badMetaRoot:seg1"))
+    }
+
+    @Test
+    fun segmentedFamilyWithMultipleInlineManifests_usesLatestManifestAndProtectsWholeFamilyWhenProtected() {
+        val root = "module:inline01"
+        val oldManifest = "$root:manifest:old"
+        val newManifest = "$root:manifest:new"
+        val seg1Key = "$root:seg1"
+        val seg2Key = "$root:seg2"
+        val cache = FakeCache()
+
+        cache.putSpan(oldManifest, 0L, 100L, lastTouchTimestamp = 100L)
+        cache.setContentLength(oldManifest, 100L)
+        cache.setExpectedSegments(oldManifest, listOf("seg1"))
+
+        cache.putSpan(newManifest, 0L, 120L, lastTouchTimestamp = 200L)
+        cache.setContentLength(newManifest, 120L)
+        cache.setExpectedSegments(newManifest, listOf("seg1", "seg2"))
+
+        cache.putSpan(seg1Key, 0L, 800L, lastTouchTimestamp = 150L)
+        cache.setContentLength(seg1Key, 800L)
+
+        // Newest manifest expects seg2, so the whole family (including older manifest + completed seg1) is partial.
+        val unprotected = inspectSongCache(cache)
+        assertEquals(0L, unprotected.completeBytes)
+        assertEquals(1_020L, unprotected.partialBytes)
+        assertEquals(setOf(oldManifest, newManifest, seg1Key), unprotected.clearablePartialKeys.toSet())
+
+        // Protecting a single member or root key protects the entire segmented family.
+        val protectedByMember = inspectSongCache(cache, protectedKeys = setOf(seg1Key))
+        assertEquals(1_020L, protectedByMember.partialBytes)
+        assertEquals(0L, protectedByMember.clearablePartialBytes)
+        assertTrue(protectedByMember.clearablePartialKeys.isEmpty())
+        assertFalse(isSongCacheKeyClearablePartial(cache, newManifest, setOf(seg1Key)))
+        assertFalse(isSongCacheKeyClearablePartial(cache, oldManifest, setOf(seg1Key)))
+        assertFalse(isSongCacheKeyClearablePartial(cache, seg1Key, setOf(root)))
+
+        // Completing seg2 satisfies newest manifest's expected suffixes -> entire family becomes complete.
+        cache.putSpan(seg2Key, 0L, 900L, lastTouchTimestamp = 250L)
+        cache.setContentLength(seg2Key, 900L)
+        val completed = inspectSongCache(cache)
+        assertEquals(1_920L, completed.completeBytes)
+        assertEquals(0L, completed.partialBytes)
+        assertTrue(completed.clearablePartialKeys.isEmpty())
     }
 }

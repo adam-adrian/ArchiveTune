@@ -11,7 +11,10 @@ import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Timeline
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.TransferListener
+import androidx.media3.exoplayer.dash.manifest.DashManifest
+import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.source.CompositeMediaSource
 import androidx.media3.exoplayer.source.ForwardingTimeline
 import androidx.media3.exoplayer.source.MediaPeriod
@@ -74,6 +77,8 @@ private class ModuleMediaSource(
 ) : CompositeMediaSource<Unit>() {
     private var scope: CoroutineScope? = null
     private var child: MediaSource? = null
+    private var activeAudio: ModuleAudioSelection? = null
+    private var activeOffline: Boolean = false
     private var failure: IOException? = null
 
     override fun getMediaItem(): MediaItem = item
@@ -115,6 +120,8 @@ private class ModuleMediaSource(
                             shouldWriteToCache = { shouldWriteToCache(item.mediaId) },
                         )
                     } ?: factory.createMediaSource(item)
+                activeAudio = audio
+                activeOffline = offline
                 child = source
                 prepareChildSource(Unit, source)
             } catch (error: CancellationException) { throw error }
@@ -130,12 +137,26 @@ private class ModuleMediaSource(
         super.maybeThrowSourceInfoRefreshError()
     }
 
+    @OptIn(UnstableApi::class)
     override fun onChildSourceInfoRefreshed(childSourceId: Unit, mediaSource: MediaSource, newTimeline: Timeline) {
         refreshSourceInfo(object : ForwardingTimeline(newTimeline) {
             override fun getWindow(windowIndex: Int, window: Timeline.Window, defaultPositionProjectionUs: Long): Timeline.Window {
                 return super.getWindow(windowIndex, window, defaultPositionProjectionUs).apply { mediaItem = item }
             }
         })
+        val audio = activeAudio
+        if (audio != null && !activeOffline && !newTimeline.isEmpty && shouldWriteToCache(item.mediaId)) {
+            val manifest = newTimeline.getWindow(0, Timeline.Window()).manifest
+            if (manifest is HlsManifest || manifest is DashManifest) {
+                scope?.launch {
+                    storage.recordExpectedSegmentedManifest(
+                        selection = audio,
+                        manifest = manifest,
+                        shouldWriteToCache = { shouldWriteToCache(item.mediaId) },
+                    )
+                }
+            }
+        }
     }
 
     override fun createPeriod(id: MediaSource.MediaPeriodId, allocator: Allocator, startPositionUs: Long): MediaPeriod =
@@ -148,6 +169,8 @@ private class ModuleMediaSource(
         scope = null
         super.releaseSourceInternal()
         child = null
+        activeAudio = null
+        activeOffline = false
         failure = null
     }
 }

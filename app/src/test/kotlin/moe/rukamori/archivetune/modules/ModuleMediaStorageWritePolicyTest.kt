@@ -13,6 +13,12 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.ContentMetadataMutations
+import moe.rukamori.archivetune.cache.FakeCache
+import moe.rukamori.archivetune.storage.MAX_EXPECTED_MODULE_SEGMENTS
+import moe.rukamori.archivetune.storage.MODULE_EXPECTED_SEGMENT_KEYS_METADATA_KEY
+import moe.rukamori.archivetune.storage.inspectSongCache
+import moe.rukamori.archivetune.storage.isSongCacheKeyClearablePartial
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -21,6 +27,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.IOException
 import java.lang.reflect.Proxy
+import java.net.URI
 
 @OptIn(UnstableApi::class)
 class ModuleMediaStorageWritePolicyTest {
@@ -201,6 +208,362 @@ class ModuleMediaStorageWritePolicyTest {
         assertEquals(0, modulePlaybackCacheFlags(download = false, offline = true))
         assertEquals(0, modulePlaybackCacheFlags(download = true, offline = true))
         assertFalse(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR == 0)
+    }
+
+    @Test
+    fun extractExpectedHlsVodSegmentSuffixes_resolvesInitAndMediaSegmentsAndDeduplicates() {
+        val baseUri = "https://cdn.example.com/audio/track1/index.m3u8"
+        val suffixes =
+            extractExpectedHlsVodSegmentSuffixes(
+                baseUri = baseUri,
+                hasEndTag = true,
+                initSegmentUrls = listOf("init.mp4", "init.mp4"),
+                segmentUrls = listOf("seg1.m4s", "https://cdn.example.com/audio/track1/seg2.m4s", "seg1.m4s"),
+                resolveUri = { base, ref -> URI.create(base).resolve(ref).toString() },
+            )
+
+        assertEquals(
+            setOf(
+                moduleSegmentCacheKeySuffix("https://cdn.example.com/audio/track1/init.mp4"),
+                moduleSegmentCacheKeySuffix("https://cdn.example.com/audio/track1/seg1.m4s"),
+                moduleSegmentCacheKeySuffix("https://cdn.example.com/audio/track1/seg2.m4s"),
+            ),
+            suffixes,
+        )
+    }
+
+    @Test
+    fun extractExpectedHlsVodSegmentSuffixes_returnsEmptyForLiveEmptyOrSeparateAudioRenditions() {
+        assertTrue(
+            extractExpectedHlsVodSegmentSuffixes(
+                baseUri = "https://cdn.example.com/live/index.m3u8",
+                hasEndTag = false,
+                segmentUrls = listOf("seg1.ts"),
+            ).isEmpty(),
+        )
+        assertTrue(
+            extractExpectedHlsVodSegmentSuffixes(
+                baseUri = "https://cdn.example.com/vod/index.m3u8",
+                hasEndTag = true,
+                segmentUrls = emptyList(),
+            ).isEmpty(),
+        )
+        assertTrue(
+            extractExpectedHlsVodSegmentSuffixes(
+                baseUri = "https://cdn.example.com/vod/master.m3u8",
+                hasEndTag = true,
+                segmentUrls = listOf("seg1.m4s"),
+                hasSeparateAudioRenditions = true,
+            ).isEmpty(),
+        )
+    }
+
+    @Test
+    fun recordExpectedModuleSegmentSuffixes_writesToNewestCachedManifestRespectsPolicyAndSkipsGhostWrites() {
+        val root = "module:hlsmeta01"
+        val oldManifest = "$root:manifest:old"
+        val newManifest = "$root:manifest:new"
+        val rootUrl = "https://cdn.example.com/master.m3u8"
+        val variantUrl = "https://cdn.example.com/audio_high/index.m3u8"
+        val expectedSuffixes = setOf("seg1", "seg2")
+
+        // No manifest span cached -> must not create ghost metadata even when write is allowed.
+        val emptyCache = FakeCache()
+        assertFalse(
+            recordExpectedModuleSegmentSuffixes(
+                playerCache = emptyCache,
+                cacheKey = root,
+                expectedSuffixes = expectedSuffixes,
+                shouldWriteToCache = { true },
+            ),
+        )
+        assertEquals("", emptyCache.getContentMetadata("$root:manifest").get(MODULE_EXPECTED_SEGMENT_KEYS_METADATA_KEY, ""))
+
+        // Policy disallows write (0 MB / Low Data / crossfade suppression) -> must skip cleanly.
+        val disallowedCache = FakeCache().apply { putSpan(newManifest, 0L, 128L, lastTouchTimestamp = 200L) }
+        assertFalse(
+            recordExpectedModuleSegmentSuffixes(
+                playerCache = disallowedCache,
+                cacheKey = root,
+                expectedSuffixes = expectedSuffixes,
+                shouldWriteToCache = { false },
+            ),
+        )
+        assertEquals("", disallowedCache.getContentMetadata(newManifest).get(MODULE_EXPECTED_SEGMENT_KEYS_METADATA_KEY, ""))
+
+        // Exceeds MAX_EXPECTED_MODULE_SEGMENTS -> rejected safely.
+        val hugeSuffixes = (1..(MAX_EXPECTED_MODULE_SEGMENTS + 1)).map { "s$it" }.toSet()
+        assertFalse(
+            recordExpectedModuleSegmentSuffixes(
+                playerCache = disallowedCache,
+                cacheKey = root,
+                expectedSuffixes = hugeSuffixes,
+                shouldWriteToCache = { true },
+            ),
+        )
+
+        // Writes to newest cached manifest; includes variant sub-playlist suffix only when actually cached (excludes HTTP 302 baseUri).
+        val multiCache =
+            FakeCache().apply {
+                putSpan(oldManifest, 0L, 100L, lastTouchTimestamp = 100L)
+                putSpan(newManifest, 0L, 120L, lastTouchTimestamp = 200L)
+            }
+        // Variant baseUri not cached (e.g. HTTP 302 redirect) -> variant suffix omitted.
+        assertTrue(
+            recordExpectedModuleSegmentSuffixes(
+                playerCache = multiCache,
+                cacheKey = root,
+                expectedSuffixes = expectedSuffixes,
+                mediaPlaylistBaseUri = variantUrl,
+                rootStreamUrl = rootUrl,
+                shouldWriteToCache = { true },
+            ),
+        )
+        assertEquals("seg1,seg2", multiCache.getContentMetadata(newManifest).get(MODULE_EXPECTED_SEGMENT_KEYS_METADATA_KEY, ""))
+        assertEquals("", multiCache.getContentMetadata(oldManifest).get(MODULE_EXPECTED_SEGMENT_KEYS_METADATA_KEY, ""))
+
+        // When multivariant sub-playlist key IS cached, its suffix is included idempotently.
+        val variantSuffix = moduleSegmentCacheKeySuffix(variantUrl)
+        multiCache.putSpan("$root:$variantSuffix", 0L, 90L, lastTouchTimestamp = 210L)
+        assertTrue(
+            recordExpectedModuleSegmentSuffixes(
+                playerCache = multiCache,
+                cacheKey = root,
+                expectedSuffixes = expectedSuffixes,
+                mediaPlaylistBaseUri = variantUrl,
+                rootStreamUrl = rootUrl,
+                shouldWriteToCache = { true },
+            ),
+        )
+        assertEquals(
+            "$variantSuffix,seg1,seg2",
+            multiCache.getContentMetadata(newManifest).get(MODULE_EXPECTED_SEGMENT_KEYS_METADATA_KEY, ""),
+        )
+        // Re-running with same inputs stays idempotent and succeeds.
+        assertTrue(
+            recordExpectedModuleSegmentSuffixes(
+                playerCache = multiCache,
+                cacheKey = root,
+                expectedSuffixes = expectedSuffixes,
+                mediaPlaylistBaseUri = variantUrl,
+                rootStreamUrl = rootUrl,
+                shouldWriteToCache = { true },
+            ),
+        )
+    }
+
+    @Test
+    fun extractExpectedDashVodSegmentSuffixes_resolvesInitIndexAndMediaSegmentsAcrossPeriodsAndAbsoluteMultiBaseUrls() {
+        val resolve: (String, String) -> String = { ref, base -> URI.create(base).resolve(ref).toString() }
+
+        // TIDAL-style inline MPD: root BaseURL is the API playback URL while init & segments use absolute CDN URLs.
+        val tidalBaseUrl = "https://api.tidal.com/v1/tracks/123/playbackinfopostpaywall"
+        val initUrl = "https://sp-pr-cf.audio.tidal.com/mediatracks/abc/0.mp4?token=x"
+        val seg1Url = "https://sp-pr-cf.audio.tidal.com/mediatracks/abc/1.mp4?token=x"
+        val seg2Url = "https://sp-pr-cf.audio.tidal.com/mediatracks/abc/2.mp4?token=x"
+        val tidalSuffixes =
+            extractExpectedDashVodSegmentSuffixes(
+                dynamic = false,
+                periods =
+                    listOf(
+                        DashVodPeriodTrack(
+                            baseUrls = listOf(tidalBaseUrl),
+                            initRef = initUrl,
+                            segmentRefs = listOf(seg1Url, seg2Url),
+                        ),
+                    ),
+                resolveRef = resolve,
+            )
+        assertEquals(
+            setOf(
+                moduleSegmentCacheKeySuffix(initUrl),
+                moduleSegmentCacheKeySuffix(seg1Url),
+                moduleSegmentCacheKeySuffix(seg2Url),
+            ),
+            tidalSuffixes,
+        )
+
+        // Multi-period VOD + relative URLs + indexRef + redundant CDN BaseURLs when segment URIs are absolute.
+        val multiPeriodSuffixes =
+            extractExpectedDashVodSegmentSuffixes(
+                dynamic = false,
+                periods =
+                    listOf(
+                        DashVodPeriodTrack(
+                            baseUrls = listOf("https://cdn1.example.com/p1/manifest.mpd"),
+                            initRef = "init.mp4",
+                            indexRef = "sidx.mp4",
+                            segmentRefs = listOf("seg1.m4s", "seg2.m4s"),
+                        ),
+                        DashVodPeriodTrack(
+                            baseUrls = listOf("https://cdn1.example.com/p2/", "https://cdn2.example.com/p2/"),
+                            initRef = "https://shared.example.com/p2/init.mp4",
+                            segmentRefs = listOf("https://shared.example.com/p2/seg1.m4s"),
+                        ),
+                    ),
+                resolveRef = resolve,
+            )
+        assertEquals(
+            setOf(
+                moduleSegmentCacheKeySuffix("https://cdn1.example.com/p1/init.mp4"),
+                moduleSegmentCacheKeySuffix("https://cdn1.example.com/p1/sidx.mp4"),
+                moduleSegmentCacheKeySuffix("https://cdn1.example.com/p1/seg1.m4s"),
+                moduleSegmentCacheKeySuffix("https://cdn1.example.com/p1/seg2.m4s"),
+                moduleSegmentCacheKeySuffix("https://shared.example.com/p2/init.mp4"),
+                moduleSegmentCacheKeySuffix("https://shared.example.com/p2/seg1.m4s"),
+            ),
+            multiPeriodSuffixes,
+        )
+    }
+
+    @Test
+    fun extractExpectedDashVodSegmentSuffixes_returnsEmptyForDynamicAmbiguousMultiBaseOrOverflow() {
+        val resolve: (String, String) -> String = { ref, base -> URI.create(base).resolve(ref).toString() }
+
+        assertTrue(
+            extractExpectedDashVodSegmentSuffixes(
+                dynamic = true,
+                periods =
+                    listOf(
+                        DashVodPeriodTrack(
+                            baseUrls = listOf("https://cdn.example.com/live/"),
+                            segmentRefs = listOf("seg1.m4s"),
+                        ),
+                    ),
+                resolveRef = resolve,
+            ).isEmpty(),
+        )
+        assertTrue(
+            extractExpectedDashVodSegmentSuffixes<String>(
+                dynamic = false,
+                periods = emptyList(),
+                resolveRef = resolve,
+            ).isEmpty(),
+        )
+        assertTrue(
+            extractExpectedDashVodSegmentSuffixes(
+                dynamic = false,
+                periods = listOf(DashVodPeriodTrack(baseUrls = emptyList(), segmentRefs = listOf("seg1.m4s"))),
+                resolveRef = resolve,
+            ).isEmpty(),
+        )
+        assertTrue(
+            extractExpectedDashVodSegmentSuffixes(
+                dynamic = false,
+                periods = listOf(DashVodPeriodTrack(baseUrls = listOf("https://cdn.example.com/"), segmentRefs = emptyList())),
+                resolveRef = resolve,
+            ).isEmpty(),
+        )
+        // Multiple CDN BaseURLs with relative refs are ambiguous -> conservatively return empty.
+        assertTrue(
+            extractExpectedDashVodSegmentSuffixes(
+                dynamic = false,
+                periods =
+                    listOf(
+                        DashVodPeriodTrack(
+                            baseUrls = listOf("https://cdn1.example.com/audio/", "https://cdn2.example.com/audio/"),
+                            segmentRefs = listOf("seg1.m4s"),
+                        ),
+                    ),
+                resolveRef = resolve,
+            ).isEmpty(),
+        )
+        // Segment count exceeding MAX_EXPECTED_MODULE_SEGMENTS -> rejected.
+        val tooManySegments = (1..(MAX_EXPECTED_MODULE_SEGMENTS + 1)).map { "seg-$it.m4s" }
+        assertTrue(
+            extractExpectedDashVodSegmentSuffixes(
+                dynamic = false,
+                periods =
+                    listOf(
+                        DashVodPeriodTrack(
+                            baseUrls = listOf("https://cdn.example.com/audio/"),
+                            segmentRefs = tooManySegments,
+                        ),
+                    ),
+                resolveRef = resolve,
+            ).isEmpty(),
+        )
+    }
+
+    @Test
+    fun dashInlineManifestEndToEnd_tracksPartialToCompleteAndEvictionTransitions() {
+        val resolve: (String, String) -> String = { ref, base -> URI.create(base).resolve(ref).toString() }
+        val root = "module:tidal01"
+        val manifestKey = "$root:manifest:inlinehash"
+        val apiUrl = "https://api.tidal.com/v1/tracks/999/playbackinfopostpaywall"
+        val initUrl = "https://sp-pr-cf.audio.tidal.com/mediatracks/xyz/0.mp4?token=t1"
+        val seg1Url = "https://sp-pr-cf.audio.tidal.com/mediatracks/xyz/1.mp4?token=t1"
+        val seg2Url = "https://sp-pr-cf.audio.tidal.com/mediatracks/xyz/2.mp4?token=t1"
+
+        val expectedSuffixes =
+            extractExpectedDashVodSegmentSuffixes(
+                dynamic = false,
+                periods =
+                    listOf(
+                        DashVodPeriodTrack(
+                            baseUrls = listOf(apiUrl),
+                            initRef = initUrl,
+                            segmentRefs = listOf(seg1Url, seg2Url),
+                        ),
+                    ),
+                resolveRef = resolve,
+            )
+        assertEquals(3, expectedSuffixes.size)
+
+        val cache = FakeCache()
+        fun FakeCache.completeSpan(key: String, bytes: Long, timestamp: Long) {
+            putSpan(key, 0L, bytes, lastTouchTimestamp = timestamp)
+            applyContentMetadataMutations(
+                key,
+                ContentMetadataMutations().apply {
+                    ContentMetadataMutations.setContentLength(this, bytes)
+                },
+            )
+        }
+
+        val initKey = "$root:${moduleSegmentCacheKeySuffix(initUrl)}"
+        val seg1Key = "$root:${moduleSegmentCacheKeySuffix(seg1Url)}"
+        val seg2Key = "$root:${moduleSegmentCacheKeySuffix(seg2Url)}"
+
+        cache.completeSpan(manifestKey, 850L, 100L)
+        cache.completeSpan(initKey, 600L, 110L)
+        cache.completeSpan(seg1Key, 12_000L, 120L)
+
+        assertTrue(
+            recordExpectedModuleSegmentSuffixes(
+                playerCache = cache,
+                cacheKey = root,
+                expectedSuffixes = expectedSuffixes,
+                rootStreamUrl = apiUrl,
+                shouldWriteToCache = { true },
+            ),
+        )
+
+        // Missing seg2 -> entire DASH family is Partial & clearable.
+        val partial = inspectSongCache(cache)
+        assertEquals(0L, partial.completeBytes)
+        assertEquals(13_450L, partial.partialBytes)
+        assertEquals(13_450L, partial.clearablePartialBytes)
+        assertEquals(setOf(manifestKey, initKey, seg1Key), partial.clearablePartialKeys.toSet())
+        assertTrue(isSongCacheKeyClearablePartial(cache, manifestKey))
+        assertTrue(isSongCacheKeyClearablePartial(cache, seg1Key))
+
+        // Streaming seg2 to EOF moves the whole family into completeBytes.
+        cache.completeSpan(seg2Key, 10_000L, 130L)
+        val complete = inspectSongCache(cache)
+        assertEquals(23_450L, complete.completeBytes)
+        assertEquals(0L, complete.partialBytes)
+        assertTrue(complete.clearablePartialKeys.isEmpty())
+        assertFalse(isSongCacheKeyClearablePartial(cache, manifestKey))
+        assertFalse(isSongCacheKeyClearablePartial(cache, initKey))
+        assertFalse(isSongCacheKeyClearablePartial(cache, seg2Key))
+
+        // LRU eviction of init segment flips the remaining family back to Partial.
+        cache.removeResource(initKey)
+        val afterEviction = inspectSongCache(cache)
+        assertEquals(0L, afterEviction.completeBytes)
+        assertEquals(22_850L, afterEviction.partialBytes)
+        assertEquals(setOf(manifestKey, seg1Key, seg2Key), afterEviction.clearablePartialKeys.toSet())
     }
 
     private fun dummyTransferListener(): TransferListener =
