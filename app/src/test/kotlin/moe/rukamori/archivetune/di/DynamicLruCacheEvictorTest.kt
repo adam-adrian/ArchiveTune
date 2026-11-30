@@ -293,4 +293,83 @@ class DynamicLruCacheEvictorTest {
         assertTrue(trimCache.getCachedSpans("evictable-1").isEmpty())
         assertFalse(trimCache.getCachedSpans("newest").isEmpty())
     }
+
+    @Test
+    fun matchesProtectedCacheKey_matchesModuleFamiliesStrictlyWithoutPrefixCollisions() {
+        val protected = setOf("yt-song", "module:abc", "module:")
+
+        assertTrue(matchesProtectedCacheKey("yt-song", protected))
+        assertFalse(matchesProtectedCacheKey("yt-song:part", protected))
+
+        assertTrue(matchesProtectedCacheKey("module:abc", protected))
+        assertTrue(matchesProtectedCacheKey("module:abc:manifest", protected))
+        assertTrue(matchesProtectedCacheKey("module:abc:manifest:deadbeef", protected))
+        assertTrue(matchesProtectedCacheKey("module:abc:seg-01", protected))
+
+        assertFalse(matchesProtectedCacheKey("module:abcdef", protected))
+        assertFalse(matchesProtectedCacheKey("module:abcdef:manifest", protected))
+        assertFalse(matchesProtectedCacheKey("module:other", protected))
+        assertFalse(matchesProtectedCacheKey("module:other:seg-01", protected))
+        assertFalse(matchesProtectedCacheKey("module:::seg-01", setOf("module::", "module:abc")))
+    }
+
+    @Test
+    fun evictorAndTrimCacheToBytes_protectModuleFamiliesAndSegmentedWritingSiblings() {
+        val activeModule = "module:activehash"
+        val writingModule = "module:writinghash"
+        val evictableModule = "module:oldhash"
+
+        val evictor = DynamicLruCacheEvictor(initialMaxBytes = 350L)
+        val cache = EvictingFakeCache(evictor)
+
+        cache.addSpan(key = "$activeModule:manifest:m1", position = 0L, length = 80L, lastTouchTimestamp = 1L)
+        cache.addSpan(key = "$activeModule:seg0", position = 0L, length = 80L, lastTouchTimestamp = 2L)
+        cache.addSpan(key = "$evictableModule:seg0", position = 0L, length = 100L, lastTouchTimestamp = 3L)
+        evictor.setProtectedKeys(setOf(activeModule))
+
+        // Writing multiple segments of a segmented module stream protects sibling manifest/segments via writingKey root.
+        cache.addSpan(key = "$writingModule:manifest", position = 0L, length = 60L, lastTouchTimestamp = 4L)
+        cache.addSpan(key = "$writingModule:seg0", position = 0L, length = 80L, lastTouchTimestamp = 5L)
+        cache.addSpan(key = "$writingModule:seg1", position = 0L, length = 80L, lastTouchTimestamp = 6L)
+
+        assertEquals(1, cache.getCachedSpans("$activeModule:manifest:m1").size)
+        assertEquals(1, cache.getCachedSpans("$activeModule:seg0").size)
+        assertTrue(cache.getCachedSpans("$evictableModule:seg0").isEmpty())
+        assertEquals(1, cache.getCachedSpans("$writingModule:manifest").size)
+        assertEquals(1, cache.getCachedSpans("$writingModule:seg0").size)
+        assertEquals(1, cache.getCachedSpans("$writingModule:seg1").size)
+
+        val trimCache = FakeCache()
+        trimCache.putSpan(key = "$activeModule:manifest", position = 0L, length = 100L, lastTouchTimestamp = 1L)
+        trimCache.putSpan(key = "$activeModule:seg0", position = 0L, length = 150L, lastTouchTimestamp = 2L)
+        trimCache.putSpan(key = "module:activehash2:seg0", position = 0L, length = 120L, lastTouchTimestamp = 3L)
+        trimCache.putSpan(key = "stale-yt", position = 0L, length = 120L, lastTouchTimestamp = 4L)
+
+        trimCacheToBytes(
+            cache = trimCache,
+            limitBytes = 380L,
+            protectedKeys = setOf(activeModule),
+        )
+
+        assertFalse(trimCache.getCachedSpans("$activeModule:manifest").isEmpty())
+        assertFalse(trimCache.getCachedSpans("$activeModule:seg0").isEmpty())
+        assertTrue(trimCache.getCachedSpans("module:activehash2:seg0").isEmpty())
+        assertFalse(trimCache.getCachedSpans("stale-yt").isEmpty())
+    }
+
+    @Test
+    fun protectAdditionalKeyIfPresent_addsModuleKeySynchronouslyOnlyWhenTrackIsProtected() {
+        val evictor = DynamicLruCacheEvictor(initialMaxBytes = 500L)
+
+        assertFalse(evictor.protectAdditionalKeyIfPresent("yt-a", "module:a"))
+        assertTrue(evictor.protectedKeys.isEmpty())
+
+        evictor.setProtectedKeys(setOf("yt-a"))
+        assertTrue(evictor.protectAdditionalKeyIfPresent("yt-a", "module:a"))
+        assertEquals(setOf("yt-a", "module:a"), evictor.protectedKeys)
+
+        assertFalse(evictor.protectAdditionalKeyIfPresent("yt-a", "module:a"))
+        assertFalse(evictor.protectAdditionalKeyIfPresent("", "module:b"))
+        assertFalse(evictor.protectAdditionalKeyIfPresent("yt-a", ""))
+    }
 }

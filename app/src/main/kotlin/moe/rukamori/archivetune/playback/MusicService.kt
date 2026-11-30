@@ -177,6 +177,7 @@ import moe.rukamori.archivetune.constants.LastFMSessionKey
 import moe.rukamori.archivetune.constants.LastFMUseNowPlaying
 import moe.rukamori.archivetune.constants.ListenBrainzEnabledKey
 import moe.rukamori.archivetune.constants.ListenBrainzTokenKey
+import moe.rukamori.archivetune.constants.LowDataModeKey
 import moe.rukamori.archivetune.constants.MaxSongCacheSizeKey
 import moe.rukamori.archivetune.constants.MediaSessionConstants.CommandClosePlayback
 import moe.rukamori.archivetune.constants.MediaSessionConstants.CommandSeekBackIncrement
@@ -224,6 +225,7 @@ import moe.rukamori.archivetune.di.CacheInvalidationSignal
 import moe.rukamori.archivetune.di.DownloadCache
 import moe.rukamori.archivetune.di.DynamicLruCacheEvictor
 import moe.rukamori.archivetune.di.PlayerCache
+import moe.rukamori.archivetune.di.matchesModuleCacheKeyFamily
 import moe.rukamori.archivetune.di.trimCacheToBytes
 import moe.rukamori.archivetune.extensions.SilentHandler
 import moe.rukamori.archivetune.extensions.collect
@@ -504,6 +506,9 @@ class MusicService :
 
     @Volatile
     private var maxSongCacheSizeMb: Int = DEFAULT_MAX_SONG_CACHE_SIZE_MB
+
+    @Volatile
+    private var lowDataModeEnabled: Boolean = false
     private val songRecoveryGate = PlaybackSongRecoveryGate()
     private val castMimeTypeCache = LruCache<String, String>(128)
     private val mediaOkHttpClient: OkHttpClient by lazy {
@@ -1287,6 +1292,7 @@ class MusicService :
             allowFixedVolume = dataStore.get(UsbBitPerfectFixedVolumeKey, false),
         )
         maxSongCacheSizeMb = dataStore.get(MaxSongCacheSizeKey, DEFAULT_MAX_SONG_CACHE_SIZE_MB)
+        lowDataModeEnabled = dataStore.get(LowDataModeKey, false)
         if (::playerCacheEvictor.isInitialized) {
             playerCacheEvictor.updateMaxSizeMegabytes(maxSongCacheSizeMb)
         }
@@ -1757,6 +1763,13 @@ class MusicService :
                 if (::playerCacheEvictor.isInitialized) {
                     playerCacheEvictor.updateMaxSizeMegabytes(sizeMb)
                 }
+            }
+
+        dataStore.data
+            .map { prefs -> prefs[LowDataModeKey] ?: false }
+            .distinctUntilChanged()
+            .collect(ioScope) { enabled ->
+                lowDataModeEnabled = enabled
             }
 
         dataStore.data
@@ -7416,7 +7429,22 @@ class MusicService :
             moduleDownloadUtil.setActivePlaybackMediaIds(activeMediaIds)
         }
         if (::playerCacheEvictor.isInitialized) {
-            playerCacheEvictor.setProtectedKeys(activeMediaIds)
+            val protectedCacheKeys =
+                buildSet {
+                    addAll(activeMediaIds)
+                    val moduleLookupIds =
+                        buildSet {
+                            addAll(activeMediaIds)
+                            if (activeMediaId != null) {
+                                player.currentMediaItem?.mediaId?.takeIf(String::isNotEmpty)?.let(::add)
+                                currentMediaMetadata.value?.id?.takeIf(String::isNotEmpty)?.let(::add)
+                            }
+                        }
+                    for (id in moduleLookupIds) {
+                        activeModuleAudio[id]?.cacheKey?.takeIf(String::isNotEmpty)?.let(::add)
+                    }
+                }
+            playerCacheEvictor.setProtectedKeys(protectedCacheKeys)
         }
     }
 
@@ -8041,7 +8069,10 @@ class MusicService :
                     withContext(Dispatchers.IO) {
                         if (category == ModulePlaybackErrorCategory.PARSING || category == ModulePlaybackErrorCategory.DECODING) {
                             try {
-                                playerCache.removeResource(selection.cacheKey)
+                                playerCache.keys
+                                    .toList()
+                                    .filter { key -> matchesModuleCacheKeyFamily(key, selection.cacheKey) }
+                                    .forEach(playerCache::removeResource)
                             } catch (failure: IOException) {
                                 Timber.tag("MusicService").w(failure, "Failed to remove module stream cache for %s", mediaId)
                             }
@@ -8278,7 +8309,7 @@ class MusicService :
                             createPlayerCacheDataSourceFactory(
                                 cacheWriteEnabled =
                                     shouldWriteToPlayerCache(
-                                        lowDataModeActive = isLowDataModeActive(),
+                                        lowDataModeActive = isLowDataModeActive(lowDataModeEnabled),
                                         maxSongCacheSizeMb = maxSongCacheSizeMb,
                                         suppressedForCrossfade = suppressedForCrossfade,
                                     ),
@@ -8355,7 +8386,7 @@ class MusicService :
         val uri = localConfiguration.uri
         if (uri.shouldBypassYouTubeResolver()) return mediaItem
         val mediaId = localConfiguration.customCacheKey ?: mediaItem.mediaId
-        val lowDataModeActive = isLowDataModeActive()
+        val lowDataModeActive = isLowDataModeActive(lowDataModeEnabled)
         val request =
             AudioStreamRequest(
                 mediaId = mediaId,
@@ -8409,7 +8440,7 @@ class MusicService :
                 ?: storedFormat?.itag?.takeIf { it > 0 }
         }
 
-        val lowDataModeActive = isLowDataModeActive()
+        val lowDataModeActive = isLowDataModeActive(lowDataModeEnabled)
         var resolvedRequestHeaders: Map<String, String> = emptyMap()
         val playbackData =
             runCatching {
@@ -8636,6 +8667,13 @@ class MusicService :
                         moduleDownloadUtil.downloadManager.downloadIndex.getDownload(id)?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED
                     },
                     selected = ::onModuleSourceOutcome,
+                    shouldWriteToCache = { mediaId ->
+                        shouldWriteToPlayerCache(
+                            lowDataModeActive = isLowDataModeActive(lowDataModeEnabled),
+                            maxSongCacheSizeMb = maxSongCacheSizeMb,
+                            suppressedForCrossfade = isCrossfadeOutgoingWriteSuppressed(playerRef, mediaId),
+                        )
+                    },
                 ),
             shouldDeferPrepare = { mediaId ->
                 val player = playerRef.get()
@@ -8657,7 +8695,7 @@ class MusicService :
         when (outcome) {
             is ModuleSourceOutcome.Selected -> onModuleAudioSelected(mediaId, outcome.selection)
             is ModuleSourceOutcome.Fallback, ModuleSourceOutcome.Bypassed -> onModuleAudioSelected(mediaId, null)
-            is ModuleSourceOutcome.Failed -> Unit
+            is ModuleSourceOutcome.Failed -> if (outcome.selection == null) onModuleAudioSelected(mediaId, null)
         }
     }
 
@@ -8684,14 +8722,32 @@ class MusicService :
         } else {
             activeModuleAudio[mediaId] = selection
             if (activeModuleAudio.size > 256) {
-                activeModuleAudio.keys.filter { it != mediaId }.take(activeModuleAudio.size - 256).forEach(activeModuleAudio::remove)
+                val keepIds =
+                    buildSet {
+                        add(mediaId)
+                        currentMediaMetadata.value?.id?.takeIf(String::isNotEmpty)?.let(::add)
+                        crossfadeHandler?.activeMediaIds?.let(::addAll)
+                        if (::playerCacheEvictor.isInitialized) {
+                            addAll(playerCacheEvictor.protectedKeys)
+                        }
+                    }
+                activeModuleAudio.keys
+                    .filter { it !in keepIds }
+                    .take((activeModuleAudio.size - 256).coerceAtLeast(0))
+                    .forEach(activeModuleAudio::remove)
             }
             remotePlaybackTrackingUrlCache.remove(mediaId)
             audioNormalizationFactorCache[mediaId] = 1f
             selection.stream.mimeType.toCastMimeType()?.let { castMimeTypeCache.put(mediaId, it) }
+            if (::playerCacheEvictor.isInitialized) {
+                playerCacheEvictor.protectAdditionalKeyIfPresent(mediaId, selection.cacheKey)
+            }
             scope.launch {
                 if (currentMediaMetadata.value?.id == mediaId) normalizeFactor.value = 1f
             }
+        }
+        scope.launch {
+            syncActivePlaybackMediaIdWithDownloads()
         }
     }
 

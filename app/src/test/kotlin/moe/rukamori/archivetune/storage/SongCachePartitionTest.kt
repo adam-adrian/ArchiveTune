@@ -149,4 +149,37 @@ class SongCachePartitionTest {
             },
         )
     }
+
+    @Test
+    fun protectedModuleKeyProtectsProgressiveAndSegmentedKeysWhileKeepingInactiveModuleKeysClearable() {
+        val cache = FakeCache()
+        val activeModule = "module:active01"
+        val staleModule = "module:stale02"
+
+        cache.putSpan(activeModule, 0L, 400L)
+        cache.setContentLength(activeModule, 1_000L)
+        cache.putSpan("$activeModule:manifest", 0L, 120L)
+        cache.putSpan("$activeModule:manifest:m1", 0L, 140L)
+        cache.putSpan("$activeModule:seg-0", 0L, 300L)
+        cache.setContentLength("$activeModule:seg-0", 1_000L)
+
+        cache.putSpan("module:active019:seg-0", 0L, 200L)
+        cache.setContentLength("module:active019:seg-0", 1_000L)
+        cache.putSpan(staleModule, 0L, 250L)
+        cache.setContentLength(staleModule, 1_000L)
+
+        val breakdown = inspectSongCache(cache, protectedKeys = setOf(activeModule))
+
+        assertEquals(0L, breakdown.completeBytes)
+        assertEquals(1_410L, breakdown.partialBytes)
+        assertEquals(450L, breakdown.clearablePartialBytes)
+        assertEquals(setOf("module:active019:seg-0", staleModule), breakdown.clearablePartialKeys.toSet())
+
+        assertFalse(isSongCacheKeyClearablePartial(cache, activeModule, setOf(activeModule)))
+        assertFalse(isSongCacheKeyClearablePartial(cache, "$activeModule:manifest", setOf(activeModule)))
+        assertFalse(isSongCacheKeyClearablePartial(cache, "$activeModule:manifest:m1", setOf(activeModule)))
+        assertFalse(isSongCacheKeyClearablePartial(cache, "$activeModule:seg-0", setOf(activeModule)))
+        assertTrue(isSongCacheKeyClearablePartial(cache, "module:active019:seg-0", setOf(activeModule)))
+        assertTrue(isSongCacheKeyClearablePartial(cache, staleModule, setOf(activeModule)))
+    }
 }

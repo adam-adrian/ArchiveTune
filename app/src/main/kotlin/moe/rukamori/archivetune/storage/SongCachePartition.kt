@@ -11,6 +11,7 @@ import androidx.compose.runtime.Immutable
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.ContentMetadata
+import moe.rukamori.archivetune.di.matchesProtectedCacheKey
 
 @Immutable
 data class SongCacheBreakdown(
@@ -40,7 +41,7 @@ internal fun isSongCacheKeyClearablePartial(
     key: String,
     protectedKeys: Set<String> = emptySet(),
 ): Boolean {
-    if (key in protectedKeys) return false
+    if (matchesProtectedCacheKey(key, protectedKeys)) return false
     val spans = runCatching { playerCache.getCachedSpans(key) }.getOrNull().orEmpty()
     val cachedBytes = spans.sumOf { span -> span.length.coerceAtLeast(0L) }
     if (cachedBytes <= 0L) return false
@@ -77,7 +78,7 @@ internal fun inspectSongCache(
             completeBytes += cachedBytes
         } else {
             partialBytes += cachedBytes
-            if (key !in protectedKeys) {
+            if (!matchesProtectedCacheKey(key, protectedKeys)) {
                 clearablePartialBytes += cachedBytes
                 clearablePartialKeys += key
             }
