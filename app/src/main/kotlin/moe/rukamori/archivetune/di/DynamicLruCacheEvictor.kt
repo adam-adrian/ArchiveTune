@@ -13,6 +13,10 @@ import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import java.util.TreeSet
 
 const val UNLIMITED_PLAYER_CACHE_BYTES = -1L
@@ -76,15 +80,30 @@ class DynamicLruCacheEvictor(
 
     private val defaultSession = SessionEvictor()
 
+    private val _protectedKeyChanges =
+        MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+    val protectedKeyChanges: SharedFlow<Unit> = _protectedKeyChanges.asSharedFlow()
+
     fun setProtectedKey(key: String?) {
         setProtectedKeys(if (key.isNullOrEmpty()) emptySet() else setOf(key))
     }
 
     fun setProtectedKeys(keys: Set<String>) {
         val normalized = keys.filterTo(LinkedHashSet()) { it.isNotEmpty() }
-        synchronized(protectedKeysLock) {
-            if (protectedKeys == normalized) return
-            protectedKeys = normalized
+        val changed =
+            synchronized(protectedKeysLock) {
+                if (protectedKeys == normalized) {
+                    false
+                } else {
+                    protectedKeys = normalized
+                    true
+                }
+            }
+        if (changed) {
+            _protectedKeyChanges.tryEmit(Unit)
         }
     }
 
@@ -93,19 +112,24 @@ class DynamicLruCacheEvictor(
         additionalKey: String,
     ): Boolean {
         if (existingKey.isEmpty() || additionalKey.isEmpty()) return false
-        return synchronized(protectedKeysLock) {
-            val current = protectedKeys
-            if (existingKey !in current || additionalKey in current) {
-                false
-            } else {
-                protectedKeys =
-                    LinkedHashSet<String>(current.size + 1).apply {
-                        addAll(current)
-                        add(additionalKey)
-                    }
-                true
+        val changed =
+            synchronized(protectedKeysLock) {
+                val current = protectedKeys
+                if (existingKey !in current || additionalKey in current) {
+                    false
+                } else {
+                    protectedKeys =
+                        LinkedHashSet<String>(current.size + 1).apply {
+                            addAll(current)
+                            add(additionalKey)
+                        }
+                    true
+                }
             }
+        if (changed) {
+            _protectedKeyChanges.tryEmit(Unit)
         }
+        return changed
     }
 
     fun updateMaxBytes(newMaxBytes: Long) {

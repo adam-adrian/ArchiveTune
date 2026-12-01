@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.rukamori.archivetune.ImageCacheInvalidationSignal
@@ -46,8 +47,10 @@ import moe.rukamori.archivetune.constants.StorageFolderPathKey
 import moe.rukamori.archivetune.constants.StorageFolderTreeUriKey
 import moe.rukamori.archivetune.di.CacheInvalidationSignal
 import moe.rukamori.archivetune.di.DownloadCache
+import moe.rukamori.archivetune.di.DynamicLruCacheEvictor
 import moe.rukamori.archivetune.di.LazyCache
 import moe.rukamori.archivetune.di.PlayerCache
+import moe.rukamori.archivetune.di.mightHaveCachedData
 import moe.rukamori.archivetune.downloads.DownloadedArtworkRepository
 import moe.rukamori.archivetune.extensions.directorySizeBytes
 import moe.rukamori.archivetune.playback.DownloadUtil
@@ -108,6 +111,9 @@ data class StorageUsage(
     val songCacheBytes: Long,
     val imageCacheBytes: Long,
     val canvasCacheBytes: Long,
+    val completedSongCacheBytes: Long = 0L,
+    val partialSongCacheBytes: Long = 0L,
+    val clearablePartialSongCacheBytes: Long = 0L,
 )
 
 enum class StorageLocationKind {
@@ -144,6 +150,7 @@ sealed interface StorageFolderUpdateResult {
 
 enum class StorageCacheKind {
     SONGS,
+    PARTIAL_SONGS,
     DOWNLOADS,
     IMAGES,
     CANVAS,
@@ -215,6 +222,7 @@ class StorageLocationRepository
         @ApplicationContext private val context: Context,
         @PlayerCache private val playerCache: Cache,
         @DownloadCache private val downloadCache: Cache,
+        private val playerCacheEvictor: DynamicLruCacheEvictor,
         private val downloadUtil: DownloadUtil,
         private val downloadedArtworkRepository: DownloadedArtworkRepository,
         private val cacheInvalidationSignal: CacheInvalidationSignal,
@@ -234,7 +242,7 @@ class StorageLocationRepository
 
         val usage: Flow<StorageUsage> =
             observeStorageUsageRefreshTriggers(
-                mediaCacheInvalidations = cacheInvalidationSignal.invalidations,
+                mediaCacheInvalidations = merge(cacheInvalidationSignal.invalidations, playerCacheEvictor.protectedKeyChanges),
                 canvasCacheInvalidations = CanvasArtworkPlaybackCache.invalidations,
                 imageCacheInvalidations = imageCacheInvalidationSignal.invalidations,
                 manualRefreshes = manualRefreshSignal,
@@ -243,16 +251,33 @@ class StorageLocationRepository
                 .distinctUntilChanged()
                 .flowOn(Dispatchers.IO)
 
-        private fun measureUsage(): StorageUsage =
-            StorageUsage(
+        private fun measureUsage(): StorageUsage {
+            val songCacheDir = cacheDirectory(context, StorageFolderKind.SONG_CACHE)
+            val songBreakdown =
+                if (migrationInProgress.get() || !playerCache.mightHaveCachedData(songCacheDir)) {
+                    SongCacheBreakdown()
+                } else {
+                    inspectSongCache(playerCache, protectedKeys = playerCacheEvictor.protectedKeys)
+                }
+            val songCacheBytes =
+                if (songBreakdown.totalBytes > 0L) {
+                    songBreakdown.totalBytes
+                } else {
+                    playerCache.measuredSize(StorageFolderKind.SONG_CACHE)
+                }
+            return StorageUsage(
                 downloadsBytes = downloadCache.measuredSize(StorageFolderKind.DOWNLOADS),
-                songCacheBytes = playerCache.measuredSize(StorageFolderKind.SONG_CACHE),
+                songCacheBytes = songCacheBytes,
                 imageCacheBytes =
                     runCatching { context.imageLoader.diskCache?.size }
                         .getOrNull()
                         ?: cacheDirectory(context, StorageFolderKind.IMAGE_CACHE).directorySizeBytes(),
                 canvasCacheBytes = cacheDirectory(context, StorageFolderKind.CANVAS_CACHE).directorySizeBytes(),
+                completedSongCacheBytes = songBreakdown.completeBytes,
+                partialSongCacheBytes = songBreakdown.partialBytes,
+                clearablePartialSongCacheBytes = songBreakdown.clearablePartialBytes,
             )
+        }
 
         private fun Cache.measuredSize(kind: StorageFolderKind): Long {
             if (migrationInProgress.get()) {
@@ -280,6 +305,7 @@ class StorageLocationRepository
                     val cleared =
                         when (kind) {
                             StorageCacheKind.SONGS -> clearMediaCache(playerCache, StorageCacheKind.SONGS, onProgress)
+                            StorageCacheKind.PARTIAL_SONGS -> clearPartialSongCache(onProgress)
                             StorageCacheKind.DOWNLOADS -> clearDownloads(onProgress)
                             StorageCacheKind.IMAGES -> clearImageCache(onProgress)
                             StorageCacheKind.CANVAS -> clearCanvasCache(onProgress)
@@ -479,6 +505,39 @@ class StorageLocationRepository
             onProgress: suspend (StorageCacheClearProgress) -> Unit,
         ): Boolean {
             val keys = runCatching { cache.keys.toList() }.getOrElse { return false }
+            return clearMediaCacheKeys(cache, keys, kind, onProgress)
+        }
+
+        private suspend fun clearPartialSongCache(
+            onProgress: suspend (StorageCacheClearProgress) -> Unit,
+        ): Boolean {
+            val partialKeys =
+                inspectSongCache(
+                    playerCache = playerCache,
+                    protectedKeys = playerCacheEvictor.protectedKeys,
+                ).clearablePartialKeys
+            return clearMediaCacheKeys(
+                cache = playerCache,
+                keys = partialKeys,
+                kind = StorageCacheKind.PARTIAL_SONGS,
+                onProgress = onProgress,
+                shouldRemove = { key ->
+                    isSongCacheKeyClearablePartial(
+                        playerCache = playerCache,
+                        key = key,
+                        protectedKeys = playerCacheEvictor.protectedKeys,
+                    )
+                },
+            )
+        }
+
+        private suspend fun clearMediaCacheKeys(
+            cache: Cache,
+            keys: List<String>,
+            kind: StorageCacheKind,
+            onProgress: suspend (StorageCacheClearProgress) -> Unit,
+            shouldRemove: (String) -> Boolean = { true },
+        ): Boolean {
             val workUnitsByKey =
                 keys.associateWith { key ->
                     cache.resourceWorkUnits(key)
@@ -500,8 +559,10 @@ class StorageLocationRepository
 
             keys.forEach { key ->
                 currentCoroutineContext().ensureActive()
-                val removed = runCatching { cache.removeResource(key) }.isSuccess
-                if (!removed) cleared = false
+                if (shouldRemove(key)) {
+                    val removed = runCatching { cache.removeResource(key) }.isSuccess
+                    if (!removed) cleared = false
+                }
                 progressReporter.emit(workUnitsByKey.getValue(key))
             }
             progressReporter.emitRemaining()
