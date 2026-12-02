@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import moe.rukamori.archivetune.appicon.RestoreLauncherEntryUseCase
 import moe.rukamori.archivetune.backup.PendingDatabaseRestore
 import moe.rukamori.archivetune.canvas.StartCanvasPolicyUseCase
@@ -70,12 +72,13 @@ import moe.rukamori.archivetune.utils.putAccountSessionIndex
 import moe.rukamori.archivetune.utils.reportException
 import moe.rukamori.archivetune.utils.toPlaybackAuthState
 import okhttp3.Dns
+import okio.Path.Companion.toOkioPath
 import timber.log.Timber
+import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.net.Proxy
 import java.util.*
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlin.system.exitProcess
 
@@ -104,10 +107,27 @@ class App :
     @Inject
     lateinit var restoreLauncherEntry: RestoreLauncherEntryUseCase
 
+    @Inject
+    lateinit var imageCacheInvalidationSignal: ImageCacheInvalidationSignal
+
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     @Volatile private var isInitialized = false
-    private val didRunImageCacheTrim = AtomicBoolean(false)
+
+    private data class SnapshotPrefs(
+        val smartTrimmer: Boolean,
+        val maxImageCacheSizeMb: Int?,
+        val resolved: Boolean,
+        val generation: Long,
+    )
+
+    private val imageCacheLock = Any()
+    private var imageDiskCache: LazyToggleableImageDiskCache? = null
+    private var latestMaxImageCacheSizeMb: Int? = null
+    private var latestSmartTrimmerEnabled: Boolean = false
+    private var hasCollectedImageCachePrefs: Boolean = false
+    private var imageCacheConfigGeneration: Long = 0L
+    private var imageCacheTrimJob: Job? = null
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
@@ -403,21 +423,124 @@ class App :
                     serviceConfig.apply(sessionKey)
                 }
         }
+        applicationScope.launch(Dispatchers.IO) {
+            dataStore.data
+                .map { prefs -> prefs[MaxImageCacheSizeKey] to (prefs[SmartTrimmerKey] ?: false) }
+                .distinctUntilChanged()
+                .collect { (maxImageCacheSizeMb, smartTrimmerEnabled) ->
+                    val (diskCache, lowered, generation) =
+                        synchronized(imageCacheLock) {
+                            val previousBytes = resolveImageDiskCacheConfig(latestMaxImageCacheSizeMb).maxSizeBytes
+                            val nextBytes = resolveImageDiskCacheConfig(maxImageCacheSizeMb).maxSizeBytes
+                            val wasLowered =
+                                hasCollectedImageCachePrefs &&
+                                    nextBytes in 1L until Long.MAX_VALUE &&
+                                    nextBytes < previousBytes
+                            latestMaxImageCacheSizeMb = maxImageCacheSizeMb
+                            latestSmartTrimmerEnabled = smartTrimmerEnabled
+                            hasCollectedImageCachePrefs = true
+                            val gen = ++imageCacheConfigGeneration
+                            Triple(imageDiskCache, wasLowered, gen)
+                        }
+                    if (diskCache != null) {
+                        diskCache.updateSettings(
+                            maxImageCacheSizeMb = maxImageCacheSizeMb,
+                            trimOnFirstInit = smartTrimmerEnabled,
+                            configGeneration = generation,
+                        )
+                        if (lowered) {
+                            imageCacheTrimJob?.cancel()
+                            imageCacheTrimJob =
+                                applicationScope.launch(Dispatchers.IO) {
+                                    runInterruptible {
+                                        diskCache.trimToLimitIfNeeded()
+                                    }
+                                }
+                        }
+                    }
+                }
+        }
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
-        val smartTrimmer = dataStore[SmartTrimmerKey] ?: false
-        val imageCacheConfig = resolveImageDiskCacheConfig(dataStore[MaxImageCacheSizeKey])
+        val cachedSnapshot =
+            synchronized(imageCacheLock) {
+                if (hasCollectedImageCachePrefs) {
+                    SnapshotPrefs(
+                        smartTrimmer = latestSmartTrimmerEnabled,
+                        maxImageCacheSizeMb = latestMaxImageCacheSizeMb,
+                        resolved = true,
+                        generation = imageCacheConfigGeneration,
+                    )
+                } else {
+                    SnapshotPrefs(
+                        smartTrimmer = false,
+                        maxImageCacheSizeMb = null,
+                        resolved = false,
+                        generation = imageCacheConfigGeneration,
+                    )
+                }
+            }
+        val (smartTrimmer, initialMaxImageCacheSizeMb, initialResolved, initialGeneration) =
+            if (cachedSnapshot.resolved) {
+                cachedSnapshot
+            } else {
+                SnapshotPrefs(
+                    smartTrimmer = dataStore[SmartTrimmerKey] ?: false,
+                    maxImageCacheSizeMb = dataStore[MaxImageCacheSizeKey],
+                    resolved = false,
+                    generation = cachedSnapshot.generation,
+                )
+            }
+        val imageCacheConfig = resolveImageDiskCacheConfig(initialMaxImageCacheSizeMb)
+        val cacheDir = StorageLocationRepository.cacheDirectory(this, StorageFolderKind.IMAGE_CACHE)
 
         val diskCache =
-            DiskCache
-                .Builder()
-                .directory(StorageLocationRepository.cacheDirectory(this, StorageFolderKind.IMAGE_CACHE))
-                .maxSizeBytes(imageCacheConfig.maxSizeBytes)
-                .build()
-
-        if (smartTrimmer && imageCacheConfig.policy == CachePolicy.ENABLED && didRunImageCacheTrim.compareAndSet(false, true)) {
-            applicationScope.launch(Dispatchers.IO) { trimImageDiskCache(diskCache) }
+            LazyToggleableImageDiskCache(
+                directory = cacheDir.toOkioPath(),
+                initialConfig = imageCacheConfig,
+                trimOnFirstInit = smartTrimmer,
+                initialConfigResolved = initialResolved,
+                initialConfigGeneration = initialGeneration,
+                createDelegate = { maxSizeBytes ->
+                    DiskCache
+                        .Builder()
+                        .directory(cacheDir)
+                        .maxSizeBytes(maxSizeBytes)
+                        .build()
+                },
+                clearUnopenedDirectory = {
+                    cacheDir.listFiles()?.forEach { child ->
+                        runCatching { child.deleteRecursively() }
+                    }
+                },
+                measureUnopenedDirectory = {
+                    cacheDir
+                        .walkTopDown()
+                        .filter(File::isFile)
+                        .sumOf { file -> runCatching { file.length() }.getOrDefault(0L) }
+                },
+                onCacheChanged = {
+                    if (::imageCacheInvalidationSignal.isInitialized) {
+                        imageCacheInvalidationSignal.notifyChanged()
+                    }
+                },
+            )
+        val catchUpSettings =
+            synchronized(imageCacheLock) {
+                imageDiskCache = diskCache
+                if (hasCollectedImageCachePrefs && imageCacheConfigGeneration > initialGeneration) {
+                    Triple(latestMaxImageCacheSizeMb, latestSmartTrimmerEnabled, imageCacheConfigGeneration)
+                } else {
+                    null
+                }
+            }
+        catchUpSettings?.let { (maxMb, smartTrim, generation) ->
+            diskCache.updateSettings(
+                maxImageCacheSizeMb = maxMb,
+                trimOnFirstInit = smartTrim,
+                configGeneration = generation,
+            )
         }
 
         return ImageLoader
@@ -425,38 +548,12 @@ class App :
             .crossfade(true)
             .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
             .diskCache(diskCache)
-            .diskCachePolicy(imageCacheConfig.policy)
+            .diskCachePolicy(CachePolicy.ENABLED)
             .components {
                 add(playlistCoverInterceptor)
                 add(downloadedArtworkRepository.coilMapper())
             }
             .build()
-    }
-
-    private fun trimImageDiskCache(diskCache: DiskCache) {
-        try {
-            val limitBytes = diskCache.maxSize
-            if (limitBytes <= 0L || limitBytes == Long.MAX_VALUE) return
-
-            val dir = java.io.File(diskCache.directory.toString())
-            if (!dir.exists()) return
-
-            val files =
-                dir
-                    .walkTopDown()
-                    .filter { it.isFile }
-                    .sortedBy { it.lastModified() }
-                    .toList()
-            var currentSize = files.sumOf { it.length() }
-            if (currentSize <= limitBytes) return
-
-            for (file in files) {
-                if (currentSize <= limitBytes) break
-                val size = file.length()
-                if (runCatching { file.delete() }.getOrDefault(false)) currentSize -= size
-            }
-        } catch (_: Exception) {
-        }
     }
 
     companion object {
@@ -479,18 +576,4 @@ class App :
             }
         }
     }
-}
-
-internal data class ImageDiskCacheConfig(
-    val policy: CachePolicy,
-    val maxSizeBytes: Long,
-)
-
-internal fun resolveImageDiskCacheConfig(maxImageCacheSizeMb: Int?): ImageDiskCacheConfig {
-    val sizeMb = maxImageCacheSizeMb ?: 512
-    if (sizeMb == 0) return ImageDiskCacheConfig(policy = CachePolicy.DISABLED, maxSizeBytes = 1L)
-    if (sizeMb < 0) return ImageDiskCacheConfig(policy = CachePolicy.ENABLED, maxSizeBytes = Long.MAX_VALUE)
-    val bytesPerMb = 1024L * 1024L
-    val safeSizeMb = sizeMb.toLong().coerceAtMost(Long.MAX_VALUE / bytesPerMb)
-    return ImageDiskCacheConfig(policy = CachePolicy.ENABLED, maxSizeBytes = safeSizeMb * bytesPerMb)
 }
