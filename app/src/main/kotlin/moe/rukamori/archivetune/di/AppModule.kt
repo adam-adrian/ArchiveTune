@@ -14,7 +14,6 @@ import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.ContentMetadataMutations
-import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import dagger.Module
@@ -32,8 +31,10 @@ import moe.rukamori.archivetune.utils.get
 import java.io.File
 import java.util.NavigableSet
 import java.util.TreeSet
+import java.util.concurrent.locks.ReentrantLock
 import javax.inject.Qualifier
 import javax.inject.Singleton
+import kotlin.concurrent.withLock
 
 @Qualifier
 @Retention(AnnotationRetention.BINARY)
@@ -43,99 +44,226 @@ annotation class PlayerCache
 @Retention(AnnotationRetention.BINARY)
 annotation class DownloadCache
 
-private class LazyCache(
-    private val create: () -> SimpleCache,
+internal class LazyCache<T : Cache>(
+    private val create: () -> T,
 ) : Cache {
-    private val lock = Any()
+    private class CacheHolder<T : Cache>(
+        val cache: T,
+        var activeCalls: Int = 0,
+        var retired: Boolean = false,
+    )
 
-    @Volatile private var cache: SimpleCache? = null
+    private val lock = ReentrantLock()
+    private val releaseFinished = lock.newCondition()
+    private var currentHolder: CacheHolder<T>? = null
+    private var retiringHolder: CacheHolder<T>? = null
+    private var releasing = false
+    private var migrationSuspended = false
 
-    private fun delegateLocked(): SimpleCache = cache ?: create().also { cache = it }
+    val isInitialized: Boolean
+        get() = lock.withLock { currentHolder != null }
 
-    private inline fun <T> withDelegate(block: (SimpleCache) -> T): T =
-        synchronized(lock) {
-            block(delegateLocked())
+    fun cacheSpaceIfInitialized(): Long? {
+        val holder =
+            lock.withLock {
+                if (migrationSuspended) return null
+                val existing = currentHolder
+                if (existing == null || existing.retired) return null
+                existing.activeCalls++
+                existing
+            }
+        return try {
+            holder.cache.cacheSpace
+        } finally {
+            releaseCall(holder)
         }
+    }
+
+    private fun acquireHolder(allowDrainingRetiring: Boolean): CacheHolder<T> =
+        lock.withLock {
+            if (allowDrainingRetiring) {
+                val active = currentHolder
+                if (active != null && !active.retired) {
+                    active.activeCalls++
+                    return@withLock active
+                }
+                val retiring = retiringHolder
+                if (retiring != null && !releasing) {
+                    retiring.activeCalls++
+                    return@withLock retiring
+                }
+            }
+            while (releasing || retiringHolder != null) {
+                releaseFinished.awaitUninterruptibly()
+            }
+            if (migrationSuspended) {
+                throw Cache.CacheException("Cache is temporarily unavailable during storage migration")
+            }
+            val existing = currentHolder
+            if (existing != null && !existing.retired) {
+                existing.activeCalls++
+                return@withLock existing
+            }
+            val created = CacheHolder(cache = create(), activeCalls = 1)
+            currentHolder = created
+            created
+        }
+
+    private fun releaseCall(holder: CacheHolder<T>) {
+        lock.withLock {
+            holder.activeCalls = (holder.activeCalls - 1).coerceAtLeast(0)
+            if (holder.retired && holder.activeCalls == 0) {
+                releaseFinished.signalAll()
+            }
+        }
+    }
+
+    private inline fun <R> withActiveDelegate(
+        allowDrainingRetiring: Boolean = false,
+        block: (T) -> R,
+    ): R {
+        val holder = acquireHolder(allowDrainingRetiring)
+        return try {
+            block(holder.cache)
+        } finally {
+            releaseCall(holder)
+        }
+    }
 
     override fun addListener(
         key: String,
         listener: Cache.Listener,
-    ) = withDelegate { cache -> cache.addListener(key, listener) }
+    ) = withActiveDelegate { it.addListener(key, listener) }
 
     override fun removeListener(
         key: String,
         listener: Cache.Listener,
-    ) = withDelegate { cache -> cache.removeListener(key, listener) }
+    ) = withActiveDelegate { it.removeListener(key, listener) }
 
-    override fun getCachedSpans(key: String): NavigableSet<CacheSpan> = withDelegate { cache -> cache.getCachedSpans(key) }
+    override fun getCachedSpans(key: String): NavigableSet<CacheSpan> = withActiveDelegate { it.getCachedSpans(key) }
 
-    override fun getKeys(): NavigableSet<String> = withDelegate { cache -> TreeSet(cache.keys) }
+    override fun getKeys(): NavigableSet<String> = withActiveDelegate { TreeSet(it.keys) }
 
-    override fun getCacheSpace(): Long = withDelegate { cache -> cache.cacheSpace }
+    override fun getCacheSpace(): Long = withActiveDelegate { it.cacheSpace }
 
-    override fun getUid(): Long = withDelegate { cache -> cache.uid }
+    override fun getUid(): Long = withActiveDelegate { it.uid }
 
     override fun getCachedLength(
         key: String,
         position: Long,
         length: Long,
-    ): Long = withDelegate { cache -> cache.getCachedLength(key, position, length) }
+    ): Long = withActiveDelegate { it.getCachedLength(key, position, length) }
 
     override fun getCachedBytes(
         key: String,
         position: Long,
         length: Long,
-    ): Long = withDelegate { cache -> cache.getCachedBytes(key, position, length) }
+    ): Long = withActiveDelegate { it.getCachedBytes(key, position, length) }
 
     override fun applyContentMetadataMutations(
         key: String,
         mutations: ContentMetadataMutations,
-    ) = withDelegate { cache -> cache.applyContentMetadataMutations(key, mutations) }
+    ) = withActiveDelegate { it.applyContentMetadataMutations(key, mutations) }
 
-    override fun getContentMetadata(key: String): ContentMetadata = withDelegate { cache -> cache.getContentMetadata(key) }
+    override fun getContentMetadata(key: String): ContentMetadata = withActiveDelegate { it.getContentMetadata(key) }
 
     override fun startReadWrite(
         key: String,
         position: Long,
         length: Long,
-    ): CacheSpan = withDelegate { cache -> cache.startReadWrite(key, position, length) }
+    ): CacheSpan = withActiveDelegate { it.startReadWrite(key, position, length) }
 
     override fun startReadWriteNonBlocking(
         key: String,
         position: Long,
         length: Long,
-    ): CacheSpan? = withDelegate { cache -> cache.startReadWriteNonBlocking(key, position, length) }
+    ): CacheSpan? = withActiveDelegate { it.startReadWriteNonBlocking(key, position, length) }
 
     override fun startFile(
         key: String,
         position: Long,
         maxLength: Long,
-    ): File = withDelegate { cache -> cache.startFile(key, position, maxLength) }
+    ): File = withActiveDelegate { it.startFile(key, position, maxLength) }
 
     override fun commitFile(
         file: File,
         length: Long,
-    ) = withDelegate { cache -> cache.commitFile(file, length) }
+    ) = withActiveDelegate(allowDrainingRetiring = true) { it.commitFile(file, length) }
 
-    override fun releaseHoleSpan(holeSpan: CacheSpan) = withDelegate { cache -> cache.releaseHoleSpan(holeSpan) }
+    override fun releaseHoleSpan(holeSpan: CacheSpan) =
+        withActiveDelegate(allowDrainingRetiring = true) { it.releaseHoleSpan(holeSpan) }
 
-    override fun removeSpan(span: CacheSpan) = withDelegate { cache -> cache.removeSpan(span) }
+    override fun removeSpan(span: CacheSpan) =
+        withActiveDelegate(allowDrainingRetiring = true) { it.removeSpan(span) }
 
-    override fun removeResource(key: String) = withDelegate { cache -> cache.removeResource(key) }
+    override fun removeResource(key: String) = withActiveDelegate { it.removeResource(key) }
 
     override fun isCached(
         key: String,
         position: Long,
         length: Long,
-    ): Boolean = withDelegate { cache -> cache.isCached(key, position, length) }
+    ): Boolean = withActiveDelegate { it.isCached(key, position, length) }
 
-    override fun release() {
-        synchronized(lock) {
-            cache?.release()
-            cache = null
+    override fun release() = releaseInternal(suspendForMigration = false)
+
+    fun releaseForMigration() = releaseInternal(suspendForMigration = true)
+
+    fun resumeAfterMigration() {
+        lock.withLock {
+            migrationSuspended = false
+            releaseFinished.signalAll()
+        }
+    }
+
+    private fun releaseInternal(suspendForMigration: Boolean) {
+        val toRelease =
+            lock.withLock {
+                if (suspendForMigration) {
+                    migrationSuspended = true
+                }
+                while (releasing || retiringHolder != null) {
+                    releaseFinished.awaitUninterruptibly()
+                }
+                val existing = currentHolder ?: return
+                currentHolder = null
+                existing.retired = true
+                retiringHolder = existing
+                while (existing.activeCalls > 0) {
+                    releaseFinished.awaitUninterruptibly()
+                }
+                releasing = true
+                existing
+            }
+        try {
+            toRelease.cache.release()
+        } finally {
+            lock.withLock {
+                if (retiringHolder === toRelease) {
+                    retiringHolder = null
+                }
+                releasing = false
+                releaseFinished.signalAll()
+            }
         }
     }
 }
+
+internal fun Cache.mightHaveCachedData(cacheDirectory: File): Boolean {
+    if (this is LazyCache<*>) {
+        val initializedSpace = runCatching { cacheSpaceIfInitialized() }.getOrNull()
+        if (initializedSpace != null) {
+            return initializedSpace > 0L
+        }
+        return cacheDirectory.hasNonEmptyFile()
+    }
+    return runCatching { cacheSpace > 0L }.getOrDefault(true)
+}
+
+internal fun File.hasNonEmptyFile(): Boolean =
+    runCatching {
+        if (!exists() || !isDirectory) return@runCatching false
+        walkTopDown().any { file -> file.isFile && file.length() > 0L }
+    }.getOrDefault(true)
 
 @Module
 @InstallIn(SingletonComponent::class)
@@ -154,21 +282,25 @@ object AppModule {
 
     @Singleton
     @Provides
+    fun providePlayerCacheEvictor(
+        @ApplicationContext context: Context,
+    ): DynamicLruCacheEvictor =
+        DynamicLruCacheEvictor(
+            initialMaxBytes = cacheLimitMegabytesToMaxBytes(context.dataStore.get(MaxSongCacheSizeKey, 1024)),
+        )
+
+    @Singleton
+    @Provides
     @PlayerCache
     fun providePlayerCache(
         @ApplicationContext context: Context,
         databaseProvider: DatabaseProvider,
+        playerCacheEvictor: DynamicLruCacheEvictor,
     ): Cache =
         LazyCache {
-            val cacheSize = context.dataStore.get(MaxSongCacheSizeKey, 1024)
-            val evictor =
-                when (cacheSize) {
-                    -1 -> NoOpCacheEvictor()
-                    else -> LeastRecentlyUsedCacheEvictor(cacheSizeMegabytesToBytes(cacheSize))
-                }
             SimpleCache(
                 StorageLocationRepository.cacheDirectory(context, StorageFolderKind.SONG_CACHE),
-                evictor,
+                playerCacheEvictor.createSessionEvictor(),
                 databaseProvider,
             )
         }
@@ -188,7 +320,3 @@ object AppModule {
             )
         }
 }
-
-private const val CacheSizeBytesPerMegabyte = 1024L * 1024L
-
-private fun cacheSizeMegabytesToBytes(sizeMegabytes: Int): Long = sizeMegabytes.toLong().coerceAtLeast(0L) * CacheSizeBytesPerMegabyte
