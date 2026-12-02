@@ -107,14 +107,30 @@ val Player.mediaItems: List<MediaItem>
             override fun get(index: Int): MediaItem = getMediaItemAt(index)
         }
 
-fun Player.findNextMediaItemById(mediaId: String): MediaItem? {
-    for (i in currentMediaItemIndex until mediaItemCount) {
-        if (getMediaItemAt(i).mediaId == mediaId) {
-            return getMediaItemAt(i)
+internal fun findMediaItemIndexById(
+    itemCount: Int,
+    currentIndex: Int,
+    mediaId: String,
+    mediaIdAt: (Int) -> String,
+): Int? {
+    if (itemCount <= 0) return null
+    val startIndex = currentIndex.takeIf { it in 0 until itemCount } ?: 0
+    for (offset in 0 until itemCount) {
+        val index = (startIndex + offset) % itemCount
+        if (mediaIdAt(index) == mediaId) {
+            return index
         }
     }
     return null
 }
+
+fun Player.findNextMediaItemById(mediaId: String): MediaItem? =
+    findMediaItemIndexById(
+        itemCount = mediaItemCount,
+        currentIndex = currentMediaItemIndex,
+        mediaId = mediaId,
+        mediaIdAt = { getMediaItemAt(it).mediaId },
+    )?.let(::getMediaItemAt)
 
 fun buildRestoredShuffleOrderIndices(originalQueueTimelineIndices: List<Int>): IntArray =
     originalQueueTimelineIndices.toIntArray()
