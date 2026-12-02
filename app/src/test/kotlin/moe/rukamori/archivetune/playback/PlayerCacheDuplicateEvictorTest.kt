@@ -248,6 +248,191 @@ class PlayerCacheDuplicateEvictorTest {
         assertEquals(listOf(SONG_A), playerCache.removedResources)
     }
 
+    @Test
+    fun evictsProgressiveAndSegmentedModuleCacheEntriesAlongWithMediaIdWithoutTouchingOtherModules() {
+        val moduleRoot = "module:track01"
+        val similarModule = "module:track019:seg-0"
+        val otherModule = "module:other02"
+
+        val playerCache =
+            FakeCache().apply {
+                putSpan(SONG_A, 0L, 500L)
+                putSpan(moduleRoot, 0L, 1_000L)
+                putSpan("$moduleRoot:manifest", 0L, 120L)
+                putSpan("$moduleRoot:manifest:m1", 0L, 140L)
+                putSpan("$moduleRoot:seg-0", 0L, 300L)
+                putSpan(similarModule, 0L, 200L)
+                putSpan(otherModule, 0L, 250L)
+            }
+        val evictor =
+            PlayerCacheDuplicateEvictor(
+                playerCache = playerCache,
+                isDownloadCompleted = { it == SONG_A },
+                scheduleEviction = {},
+            )
+
+        assertTrue(evictor.evictIfEligible(SONG_A, extraCacheKeys = setOf(moduleRoot)))
+
+        assertTrue(playerCache.getCachedSpans(SONG_A).isEmpty())
+        assertTrue(playerCache.getCachedSpans(moduleRoot).isEmpty())
+        assertTrue(playerCache.getCachedSpans("$moduleRoot:manifest").isEmpty())
+        assertTrue(playerCache.getCachedSpans("$moduleRoot:manifest:m1").isEmpty())
+        assertTrue(playerCache.getCachedSpans("$moduleRoot:seg-0").isEmpty())
+        assertFalse(playerCache.getCachedSpans(similarModule).isEmpty())
+        assertFalse(playerCache.getCachedSpans(otherModule).isEmpty())
+    }
+
+    @Test
+    fun defersModuleKeyEvictionWhileActiveInPlaybackOrCrossfadeUntilCleared() {
+        val moduleA = "module:a1"
+        val moduleB = "module:b2"
+        val playerCache =
+            FakeCache().apply {
+                putSpan(moduleA, 0L, 1_000L)
+                putSpan("$moduleA:seg-0", 0L, 400L)
+                putSpan(moduleB, 0L, 1_000L)
+            }
+        val extraByMediaId =
+            mapOf(
+                SONG_A to setOf(moduleA),
+                SONG_B to setOf(moduleB),
+            )
+        val completedIds = mutableSetOf(SONG_A, SONG_B)
+        lateinit var evictor: PlayerCacheDuplicateEvictor
+        evictor =
+            PlayerCacheDuplicateEvictor(
+                playerCache = playerCache,
+                isDownloadCompleted = { it in completedIds },
+                scheduleEviction = { id -> evictor.evictIfEligible(id, extraByMediaId[id].orEmpty()) },
+            )
+
+        evictor.setActivePlaybackMediaIds(setOf(SONG_A, SONG_B))
+        evictor.onDownloadCompleted(SONG_A)
+        evictor.onDownloadCompleted(SONG_B)
+
+        assertFalse(playerCache.getCachedSpans(moduleA).isEmpty())
+        assertFalse(playerCache.getCachedSpans("$moduleA:seg-0").isEmpty())
+        assertFalse(playerCache.getCachedSpans(moduleB).isEmpty())
+
+        evictor.setActivePlaybackMediaIds(setOf(SONG_B))
+        assertTrue(playerCache.getCachedSpans(moduleA).isEmpty())
+        assertTrue(playerCache.getCachedSpans("$moduleA:seg-0").isEmpty())
+        assertFalse(playerCache.getCachedSpans(moduleB).isEmpty())
+
+        evictor.setActivePlaybackMediaIds(emptySet())
+        assertTrue(playerCache.getCachedSpans(moduleB).isEmpty())
+    }
+
+    @Test
+    fun stopsMultiSegmentEvictionMidLoopIfPlaybackResumesAndRequeuesPendingId() {
+        val moduleA = "module:multi"
+        lateinit var evictor: PlayerCacheDuplicateEvictor
+        val playerCache =
+            object : FakeCache() {
+                override fun removeResource(key: String) {
+                    super.removeResource(key)
+                    if (key == "$moduleA:manifest") {
+                        evictor.setActivePlaybackMediaId(SONG_A)
+                    }
+                }
+            }.apply {
+                putSpan("$moduleA:manifest", 0L, 120L)
+                putSpan("$moduleA:seg-0", 0L, 400L)
+                putSpan("$moduleA:seg-1", 0L, 400L)
+            }
+        evictor =
+            PlayerCacheDuplicateEvictor(
+                playerCache = playerCache,
+                isDownloadCompleted = { it == SONG_A },
+                scheduleEviction = { id -> evictor.evictIfEligible(id, setOf(moduleA)) },
+            )
+
+        assertTrue(evictor.evictIfEligible(SONG_A, extraCacheKeys = setOf(moduleA)))
+        assertTrue(playerCache.getCachedSpans("$moduleA:manifest").isEmpty())
+        assertFalse(playerCache.getCachedSpans("$moduleA:seg-0").isEmpty())
+        assertFalse(playerCache.getCachedSpans("$moduleA:seg-1").isEmpty())
+
+        // Clearing active playback drains the deferred eviction for the remaining segments.
+        evictor.setActivePlaybackMediaId(null)
+        assertTrue(playerCache.getCachedSpans("$moduleA:seg-0").isEmpty())
+        assertTrue(playerCache.getCachedSpans("$moduleA:seg-1").isEmpty())
+    }
+
+    @Test
+    fun continuesEvictingRemainingModuleKeysWhenSingleKeyRemovalFails() {
+        val moduleA = "module:partialfail"
+        val failures = mutableListOf<String>()
+        val playerCache =
+            object : FakeCache() {
+                override fun removeResource(key: String) {
+                    if (key == "$moduleA:manifest") {
+                        throw IllegalStateException("locked manifest")
+                    }
+                    super.removeResource(key)
+                }
+            }.apply {
+                putSpan(moduleA, 0L, 500L)
+                putSpan("$moduleA:manifest", 0L, 120L)
+                putSpan("$moduleA:seg-0", 0L, 400L)
+            }
+        val evictor =
+            PlayerCacheDuplicateEvictor(
+                playerCache = playerCache,
+                isDownloadCompleted = { it == SONG_A },
+                scheduleEviction = {},
+                onEvictionFailure = { mediaId, _ -> failures += mediaId },
+            )
+
+        assertTrue(evictor.evictIfEligible(SONG_A, extraCacheKeys = setOf(moduleA)))
+        assertEquals(listOf(SONG_A), failures)
+        assertTrue(playerCache.getCachedSpans(moduleA).isEmpty())
+        assertFalse(playerCache.getCachedSpans("$moduleA:manifest").isEmpty())
+        assertTrue(playerCache.getCachedSpans("$moduleA:seg-0").isEmpty())
+    }
+
+    @Test
+    fun usesCachedKeysSnapshotAndSkipsKeysScanWhenCacheSpaceIsZero() {
+        val moduleA = "module:snap"
+        val snapshotCache =
+            object : FakeCache() {
+                override fun getKeys(): java.util.NavigableSet<String> =
+                    throw AssertionError("Unexpected playerCache.keys scan when snapshot is supplied")
+            }.apply {
+                putSpan(moduleA, 0L, 500L)
+                putSpan("$moduleA:seg-0", 0L, 300L)
+            }
+        val snapshotEvictor =
+            PlayerCacheDuplicateEvictor(
+                playerCache = snapshotCache,
+                isDownloadCompleted = { it == SONG_A },
+                scheduleEviction = {},
+            )
+
+        assertTrue(
+            snapshotEvictor.evictIfEligible(
+                mediaId = SONG_A,
+                extraCacheKeys = setOf(moduleA),
+                cachedKeysSnapshot = listOf(moduleA, "$moduleA:seg-0", "module:other"),
+            ),
+        )
+        assertTrue(snapshotCache.getCachedSpans(moduleA).isEmpty())
+        assertTrue(snapshotCache.getCachedSpans("$moduleA:seg-0").isEmpty())
+
+        val emptyCache =
+            object : FakeCache() {
+                override fun getKeys(): java.util.NavigableSet<String> =
+                    throw AssertionError("Unexpected playerCache.keys scan when cacheSpace == 0")
+            }
+        val emptyEvictor =
+            PlayerCacheDuplicateEvictor(
+                playerCache = emptyCache,
+                isDownloadCompleted = { it == SONG_A },
+                scheduleEviction = {},
+            )
+
+        assertFalse(emptyEvictor.evictIfEligible(SONG_A, extraCacheKeys = setOf(moduleA)))
+    }
+
     private companion object {
         const val SONG_A = "song-a"
         const val SONG_B = "song-b"

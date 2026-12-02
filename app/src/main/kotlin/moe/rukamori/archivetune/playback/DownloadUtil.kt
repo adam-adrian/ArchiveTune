@@ -309,8 +309,19 @@ class DownloadUtil
                         .toList()
                 val songCacheDir = StorageLocationRepository.cacheDirectory(context, StorageFolderKind.SONG_CACHE)
                 if (completedDownloadIds.isNotEmpty() && playerCache.mightHaveCachedData(songCacheDir)) {
-                    for (downloadId in completedDownloadIds) {
-                        playerCacheDuplicateEvictor.evictIfEligible(downloadId)
+                    val cachedKeysSnapshot =
+                        try {
+                            if (playerCache.cacheSpace > 0L) playerCache.keys.toList() else emptyList()
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (exception: Exception) {
+                            Timber.tag(TAG).w(exception, "Failed to snapshot playerCache keys on startup")
+                            emptyList()
+                        }
+                    if (cachedKeysSnapshot.isNotEmpty()) {
+                        for (downloadId in completedDownloadIds) {
+                            evictDuplicatePlayerCache(downloadId, cachedKeysSnapshot)
+                        }
                     }
                 }
                 downloadedArtworkRepository.retainForDownloads(result.keys)
@@ -345,8 +356,28 @@ class DownloadUtil
 
         private fun schedulePlayerCacheEviction(mediaId: String) {
             downloadScope.launch {
-                playerCacheDuplicateEvictor.evictIfEligible(mediaId)
+                evictDuplicatePlayerCache(mediaId)
             }
+        }
+
+        private suspend fun evictDuplicatePlayerCache(
+            mediaId: String,
+            cachedKeysSnapshot: Collection<String>? = null,
+        ) {
+            val extraCacheKeys =
+                try {
+                    moduleBindings.find(mediaId)?.cacheKey?.takeIf(String::isNotEmpty)?.let(::setOf).orEmpty()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (error: Exception) {
+                    Timber.tag(TAG).w(error, "Failed to resolve module download binding for %s", mediaId)
+                    emptySet()
+                }
+            playerCacheDuplicateEvictor.evictIfEligible(
+                mediaId = mediaId,
+                extraCacheKeys = extraCacheKeys,
+                cachedKeysSnapshot = cachedKeysSnapshot,
+            )
         }
 
         private fun refreshActiveDownloadSnapshots() {

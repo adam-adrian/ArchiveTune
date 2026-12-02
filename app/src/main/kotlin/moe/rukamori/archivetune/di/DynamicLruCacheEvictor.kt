@@ -16,6 +16,37 @@ import java.util.TreeSet
 
 const val UNLIMITED_PLAYER_CACHE_BYTES = -1L
 private const val CACHE_BYTES_PER_MEGABYTE = 1024L * 1024L
+internal const val MODULE_CACHE_KEY_PREFIX = "module:"
+
+internal fun moduleCacheKeyRoot(key: String): String? {
+    if (!key.startsWith(MODULE_CACHE_KEY_PREFIX)) return null
+    val secondColon = key.indexOf(':', startIndex = MODULE_CACHE_KEY_PREFIX.length)
+    val root = if (secondColon == -1) key else key.substring(0, secondColon)
+    return root.takeIf { it.length > MODULE_CACHE_KEY_PREFIX.length }
+}
+
+internal fun matchesModuleCacheKeyFamily(
+    key: String,
+    moduleRoot: String,
+): Boolean {
+    if (moduleCacheKeyRoot(moduleRoot) != moduleRoot) {
+        return false
+    }
+    if (key == moduleRoot) return true
+    return key.length > moduleRoot.length &&
+        key[moduleRoot.length] == ':' &&
+        key.startsWith(moduleRoot)
+}
+
+internal fun matchesProtectedCacheKey(
+    key: String,
+    protectedKeys: Set<String>,
+): Boolean {
+    if (protectedKeys.isEmpty()) return false
+    if (key in protectedKeys) return true
+    if (!key.startsWith(MODULE_CACHE_KEY_PREFIX)) return false
+    return protectedKeys.any { protected -> matchesModuleCacheKeyFamily(key, protected) }
+}
 
 fun cacheLimitMegabytesToMaxBytes(sizeMegabytes: Int): Long =
     when {
@@ -37,6 +68,8 @@ class DynamicLruCacheEvictor(
     var protectedKeys: Set<String> = emptySet()
         private set
 
+    private val protectedKeysLock = Any()
+
     val protectedKey: String?
         get() = protectedKeys.firstOrNull()
 
@@ -48,8 +81,30 @@ class DynamicLruCacheEvictor(
 
     fun setProtectedKeys(keys: Set<String>) {
         val normalized = keys.filterTo(LinkedHashSet()) { it.isNotEmpty() }
-        if (protectedKeys == normalized) return
-        protectedKeys = normalized
+        synchronized(protectedKeysLock) {
+            if (protectedKeys == normalized) return
+            protectedKeys = normalized
+        }
+    }
+
+    fun protectAdditionalKeyIfPresent(
+        existingKey: String,
+        additionalKey: String,
+    ): Boolean {
+        if (existingKey.isEmpty() || additionalKey.isEmpty()) return false
+        return synchronized(protectedKeysLock) {
+            val current = protectedKeys
+            if (existingKey !in current || additionalKey in current) {
+                false
+            } else {
+                protectedKeys =
+                    LinkedHashSet<String>(current.size + 1).apply {
+                        addAll(current)
+                        add(additionalKey)
+                    }
+                true
+            }
+        }
     }
 
     fun updateMaxBytes(newMaxBytes: Long) {
@@ -144,11 +199,14 @@ class DynamicLruCacheEvictor(
             val limit = maxBytes
             if (limit < 0L) return
             val activeKeys = protectedKeys
+            val writingModuleRoot = moduleCacheKeyRoot(writingKey)
             val safeRequired = requiredSpace.coerceAtLeast(0L)
             while (exceedsLimit(currentSize, safeRequired, limit) && leastRecentlyUsed.isNotEmpty()) {
                 val candidate =
                     leastRecentlyUsed.firstOrNull { span ->
-                        span.key !in activeKeys && span.key != writingKey
+                        !matchesProtectedCacheKey(span.key, activeKeys) &&
+                            span.key != writingKey &&
+                            (writingModuleRoot == null || !matchesModuleCacheKeyFamily(span.key, writingModuleRoot))
                     } ?: break
                 val sizeBefore = leastRecentlyUsed.size
                 cache.removeSpan(candidate)
@@ -218,7 +276,7 @@ internal fun trimCacheToBytes(
         runCatching {
             cache.keys
                 .asSequence()
-                .filter { key -> key !in protectedKeys }
+                .filter { key -> !matchesProtectedCacheKey(key, protectedKeys) }
                 .mapNotNull { key ->
                     runCatching {
                         val spans = cache.getCachedSpans(key)

@@ -10,6 +10,7 @@ package moe.rukamori.archivetune.playback
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
 import kotlinx.coroutines.CancellationException
+import moe.rukamori.archivetune.di.matchesProtectedCacheKey
 
 @OptIn(UnstableApi::class)
 internal class PlayerCacheDuplicateEvictor(
@@ -65,23 +66,70 @@ internal class PlayerCacheDuplicateEvictor(
         }
     }
 
-    fun evictIfEligible(mediaId: String): Boolean {
+    fun evictIfEligible(
+        mediaId: String,
+        extraCacheKeys: Set<String> = emptySet(),
+        cachedKeysSnapshot: Collection<String>? = null,
+    ): Boolean {
         if (!isEligibleToEvict(mediaId)) return false
-        return try {
-            if (playerCache.getCachedSpans(mediaId).isEmpty()) {
+        val normalizedExtraKeys = extraCacheKeys.filterTo(LinkedHashSet()) { it.isNotEmpty() }
+        if (normalizedExtraKeys.isEmpty()) {
+            return try {
+                if (playerCache.getCachedSpans(mediaId).isEmpty()) {
+                    false
+                } else if (!isEligibleToEvict(mediaId)) {
+                    false
+                } else {
+                    playerCache.removeResource(mediaId)
+                    true
+                }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                onEvictionFailure(mediaId, exception)
                 false
-            } else if (!isEligibleToEvict(mediaId)) {
-                false
-            } else {
-                playerCache.removeResource(mediaId)
-                true
             }
-        } catch (exception: CancellationException) {
-            throw exception
-        } catch (exception: Exception) {
-            onEvictionFailure(mediaId, exception)
-            false
         }
+        val keysToEvict =
+            try {
+                LinkedHashSet<String>().apply {
+                    if (playerCache.getCachedSpans(mediaId).isNotEmpty()) {
+                        add(mediaId)
+                    }
+                    val keysToScan =
+                        cachedKeysSnapshot
+                            ?: if (playerCache.cacheSpace > 0L) {
+                                playerCache.keys.toList()
+                            } else {
+                                emptyList()
+                            }
+                    for (key in keysToScan) {
+                        if (matchesProtectedCacheKey(key, normalizedExtraKeys)) {
+                            add(key)
+                        }
+                    }
+                }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                onEvictionFailure(mediaId, exception)
+                return false
+            }
+        var evictedAny = false
+        for (key in keysToEvict) {
+            if (!isEligibleToEvict(mediaId)) break
+            try {
+                if (playerCache.getCachedSpans(key).isNotEmpty() && isEligibleToEvict(mediaId)) {
+                    playerCache.removeResource(key)
+                    evictedAny = true
+                }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                onEvictionFailure(mediaId, exception)
+            }
+        }
+        return evictedAny
     }
 
     private fun isEligibleToEvict(mediaId: String): Boolean {

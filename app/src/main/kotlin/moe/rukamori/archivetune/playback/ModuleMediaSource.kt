@@ -42,6 +42,7 @@ internal class ModuleMediaSourceFactory(
     private val storage: ModuleMediaStorage,
     private val completedDownload: (String) -> Boolean,
     private val selected: (String, ModuleSourceOutcome) -> Unit,
+    private val shouldWriteToCache: (String) -> Boolean = { true },
 ) : MediaSource.Factory by delegate {
     override fun setDrmSessionManagerProvider(drmSessionManagerProvider: DrmSessionManagerProvider): MediaSource.Factory {
         delegate.setDrmSessionManagerProvider(drmSessionManagerProvider)
@@ -57,7 +58,7 @@ internal class ModuleMediaSourceFactory(
         val configuration = mediaItem.localConfiguration ?: return delegate.createMediaSource(mediaItem)
         if (configuration.uri.scheme in listOf("content", "file", "android.resource", "http", "https") ||
             mediaItem.metadata?.let { !it.moduleMatchMetadata().eligible } == true) return delegate.createMediaSource(mediaItem)
-        return ModuleMediaSource(mediaItem, delegate, resolver, bindings, storage, completedDownload, selected)
+        return ModuleMediaSource(mediaItem, delegate, resolver, bindings, storage, completedDownload, selected, shouldWriteToCache)
     }
 }
 
@@ -69,6 +70,7 @@ private class ModuleMediaSource(
     private val storage: ModuleMediaStorage,
     private val completedDownload: (String) -> Boolean,
     private val selected: (String, ModuleSourceOutcome) -> Unit,
+    private val shouldWriteToCache: (String) -> Boolean,
 ) : CompositeMediaSource<Unit>() {
     private var scope: CoroutineScope? = null
     private var child: MediaSource? = null
@@ -104,7 +106,15 @@ private class ModuleMediaSource(
                         else -> ModuleSourceOutcome.Bypassed
                     },
                 )
-                val source = audio?.let { storage.mediaSource(item, it, offline) } ?: factory.createMediaSource(item)
+                val source =
+                    audio?.let {
+                        storage.mediaSource(
+                            item = item,
+                            selection = it,
+                            offline = offline,
+                            shouldWriteToCache = { shouldWriteToCache(item.mediaId) },
+                        )
+                    } ?: factory.createMediaSource(item)
                 child = source
                 prepareChildSource(Unit, source)
             } catch (error: CancellationException) { throw error }
