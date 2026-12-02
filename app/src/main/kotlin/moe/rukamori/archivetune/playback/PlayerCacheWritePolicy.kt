@@ -10,13 +10,16 @@ package moe.rukamori.archivetune.playback
 internal fun shouldWriteToPlayerCache(
     lowDataModeActive: Boolean,
     maxSongCacheSizeMb: Int,
-): Boolean = !lowDataModeActive && maxSongCacheSizeMb != 0
+    suppressedForCrossfade: Boolean = false,
+): Boolean = !suppressedForCrossfade && !lowDataModeActive && maxSongCacheSizeMb != 0
 
 internal fun shouldPersistPlayerCacheMetadata(
     cacheBypassed: Boolean,
     lowDataModeActive: Boolean,
     maxSongCacheSizeMb: Int,
     hasExistingCachedSpans: Boolean,
+    suppressedForCrossfade: Boolean = false,
 ): Boolean =
     !cacheBypassed &&
-        (shouldWriteToPlayerCache(lowDataModeActive, maxSongCacheSizeMb) || hasExistingCachedSpans)
+        !suppressedForCrossfade &&
+        (shouldWriteToPlayerCache(lowDataModeActive, maxSongCacheSizeMb, suppressedForCrossfade) || hasExistingCachedSpans)

@@ -81,6 +81,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadService
@@ -333,6 +334,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -687,6 +689,8 @@ class MusicService :
     private var crossfadeStyle = SmartMixStyle.SMOOTH
     private var crossfadeSmartTiming = true
     private var crossfadeSuppressedMediaId: String? = null
+    private var crossfadeOutgoingSawReadyMediaId: String? = null
+    private var crossfadeSeekDiscontinuityGeneration = 0L
     private var crossfadeHandler: CrossfadeHandler? = null
     private var effectiveSkipSilence = false
     private val smartMixProcessors = java.util.WeakHashMap<ExoPlayer, SmartMixAudioProcessor>()
@@ -1318,6 +1322,7 @@ class MusicService :
                 },
             ).apply {
                 addListener(audioEffectPlayerListener)
+                onBeforeTrackChange = { crossfadeHandler?.clearSchedule() }
             }
         castPlaybackRepository = CastPlaybackRepositoryLocator.get(this)
         player =
@@ -1361,6 +1366,7 @@ class MusicService :
                 onMixProgress = ::onSmartMixProgress,
                 onFadeFinished = ::onCrossfadeFinished,
                 onAbandoned = ::onCrossfadeAbandoned,
+                onProtectedMediaChanged = ::syncActivePlaybackMediaIdWithDownloads,
             )
         sponsorBlockPlaybackController.attach(player, scope)
         playerInitialized.value = true
@@ -1461,6 +1467,15 @@ class MusicService :
         snapshotFlow { sleepTimer.isActive }
             .distinctUntilChanged()
             .collect(scope) { updateNotification() }
+        snapshotFlow { sleepTimer.pauseWhenSongEnd }
+            .distinctUntilChanged()
+            .collect(scope) { pauseAtEnd ->
+                if (pauseAtEnd) {
+                    cancelCrossfade(resetVolume = true)
+                } else {
+                    scheduleCrossfade()
+                }
+            }
         combine(
             currentMediaMetadata.map { it?.id to it?.isPodcast }.distinctUntilChanged(),
             currentSong
@@ -3041,10 +3056,47 @@ class MusicService :
         updateNotification()
     }
 
+    private data class CrossfadeCandidate(
+        val outgoingPlayer: ExoPlayer,
+        val outgoingIndex: Int,
+        val outgoingMediaId: String,
+        val incomingIndex: Int,
+        val incomingMediaId: String,
+        val repeatCurrent: Boolean,
+        val outgoingTrack: SmartMixTrack,
+        val incomingTrack: SmartMixTrack,
+    ) {
+        fun toPendingReservation(): CrossfadeOutgoingReservation? =
+            if (repeatCurrent || incomingIndex == outgoingIndex || incomingMediaId == outgoingMediaId) {
+                null
+            } else {
+                CrossfadeOutgoingReservation(
+                    outgoingPlayer = outgoingPlayer,
+                    outgoingIndex = outgoingIndex,
+                    outgoingMediaId = outgoingMediaId,
+                    incomingIndex = incomingIndex,
+                    incomingMediaId = incomingMediaId,
+                )
+            }
+    }
+
     private fun scheduleCrossfade() {
         if (!::player.isInitialized) return
-        val plan = resolveCrossfadePlan()
-        crossfadeHandler?.schedule(plan)
+        val candidate = resolveCrossfadeCandidate()
+        if (candidate == null) {
+            crossfadeHandler?.schedule(plan = null, pendingReservation = null)
+            publishSmartMixStatus(null)
+            return
+        }
+        val durationMs = candidate.outgoingPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+        val plan = durationMs?.let { resolveCrossfadePlan(candidate, it) }
+        val pendingReservation =
+            if (shouldHoldPendingCrossfadeReservation(candidate.outgoingPlayer.duration, candidate.outgoingPlayer.playbackState)) {
+                candidate.toPendingReservation()
+            } else {
+                null
+            }
+        crossfadeHandler?.schedule(plan = plan, pendingReservation = pendingReservation)
         publishSmartMixStatus(plan)
     }
 
@@ -3079,7 +3131,7 @@ class MusicService :
     private fun isLocalPlaybackActive(): Boolean =
         ::player.isInitialized && player.deviceInfo.playbackType == androidx.media3.common.DeviceInfo.PLAYBACK_TYPE_LOCAL
 
-    private fun resolveCrossfadePlan(): CrossfadePlan? {
+    private fun resolveCrossfadeCandidate(): CrossfadeCandidate? {
         if (!crossfadeEnabled || crossfadeDurationMs <= 0L) return null
         if (sleepTimer.pauseWhenSongEnd) return null
         if (bitPerfectOutput.dacClaimed.value || bitPerfectOutput.status.value.active) return null
@@ -3101,7 +3153,22 @@ class MusicService :
         if (currentItem.metadata?.isPodcast == true || targetItem.metadata?.isPodcast == true) return null
         if (!repeatCurrent && crossfadeGapless && isGaplessAlbumTransition(currentItem, targetItem)) return null
 
-        val durationMs = localPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: return null
+        return CrossfadeCandidate(
+            outgoingPlayer = localPlayer,
+            outgoingIndex = currentIndex,
+            outgoingMediaId = currentItem.mediaId,
+            incomingIndex = targetIndex,
+            incomingMediaId = targetItem.mediaId,
+            repeatCurrent = repeatCurrent,
+            outgoingTrack = currentItem.toSmartMixTrack(),
+            incomingTrack = targetItem.toSmartMixTrack(),
+        )
+    }
+
+    private fun resolveCrossfadePlan(
+        candidate: CrossfadeCandidate,
+        durationMs: Long,
+    ): CrossfadePlan? {
         val fadeDurationMs =
             if (crossfadeSmartTiming) {
                 CrossfadePlan.adaptiveFadeDurationMs(durationMs, crossfadeDurationMs)
@@ -3110,16 +3177,16 @@ class MusicService :
             }
         val triggerPositionMs = CrossfadePlan.triggerPositionMs(durationMs, fadeDurationMs) ?: return null
         return CrossfadePlan(
-            outgoingMediaId = currentItem.mediaId,
-            outgoingIndex = currentIndex,
-            incomingMediaId = targetItem.mediaId,
-            incomingIndex = targetIndex,
+            outgoingMediaId = candidate.outgoingMediaId,
+            outgoingIndex = candidate.outgoingIndex,
+            incomingMediaId = candidate.incomingMediaId,
+            incomingIndex = candidate.incomingIndex,
             triggerPositionMs = triggerPositionMs,
             fadeDurationMs = fadeDurationMs,
             style = crossfadeStyle,
             smartTiming = crossfadeSmartTiming,
-            outgoingTrack = currentItem.toSmartMixTrack(),
-            incomingTrack = targetItem.toSmartMixTrack(),
+            outgoingTrack = candidate.outgoingTrack,
+            incomingTrack = candidate.incomingTrack,
         )
     }
 
@@ -3155,12 +3222,13 @@ class MusicService :
     }
 
     private fun buildLocalExoPlayer(): ExoPlayer {
+        val playerRef = AtomicReference<ExoPlayer?>(null)
         val smartMixProcessor = SmartMixAudioProcessor()
         return ExoPlayer
             .Builder(this)
-            .setMediaSourceFactory(createMediaSourceFactory())
+            .setMediaSourceFactory(createMediaSourceFactory(playerRef))
             .setRenderersFactory(createRenderersFactory(smartMixProcessor))
-            .setLoadControl(createPrimaryLoadControl())
+            .setLoadControl(createPrimaryLoadControl(playerRef))
             .setTrackSelector(DefaultTrackSelector(this, SafeTrackSelectionFactory()))
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -3171,9 +3239,10 @@ class MusicService :
             .setSeekForwardIncrementMs(5000)
             .setDeviceVolumeControlEnabled(true)
             .build()
-            .apply {
-                setOffloadEnabled(false)
-                smartMixProcessors[this] = smartMixProcessor
+            .also { player ->
+                playerRef.set(player)
+                player.setOffloadEnabled(false)
+                smartMixProcessors[player] = smartMixProcessor
             }
     }
 
@@ -3214,6 +3283,12 @@ class MusicService :
     }
 
     private fun onCrossfadeFinished() {
+        crossfadeSeekDiscontinuityGeneration++
+        crossfadeOutgoingSawReadyMediaId =
+            resolveCrossfadeOutgoingSawReadyMediaId(
+                playbackState = localPlayer.playbackState,
+                currentMediaId = localPlayer.currentMediaItem?.mediaId,
+            )
         applyEffectiveVolumeImmediately()
         updateAudiblePlaybackRecovery()
         scheduleCrossfade()
@@ -5030,7 +5105,20 @@ class MusicService :
 
     internal fun removeQueueItems(windows: List<Timeline.Window>): QueueRemoval? {
         if (isTogetherGuestSession()) return null
-        return QueueRemoval.remove(queueEditPlayer(), windows).also { pendingQueueRemoval = it }
+        val editPlayer = queueEditPlayer()
+        val currentIndex = editPlayer.currentMediaItemIndex
+        val timeline = editPlayer.currentTimeline
+        if (
+            editPlayer === localPlayer &&
+            !timeline.isEmpty &&
+            currentIndex in 0 until timeline.windowCount
+        ) {
+            val currentUid = timeline.getWindow(currentIndex, Timeline.Window()).uid
+            if (windows.any { it.uid == currentUid }) {
+                crossfadeHandler?.clearSchedule()
+            }
+        }
+        return QueueRemoval.remove(editPlayer, windows).also { pendingQueueRemoval = it }
     }
 
     internal fun restoreQueueItems(removal: QueueRemoval): Boolean {
@@ -7353,6 +7441,12 @@ class MusicService :
         }
 
         crossfadeSuppressedMediaId = null
+        crossfadeSeekDiscontinuityGeneration++
+        crossfadeOutgoingSawReadyMediaId =
+            resolveCrossfadeOutgoingSawReadyMediaId(
+                playbackState = localPlayer.playbackState,
+                currentMediaId = localPlayer.currentMediaItem?.mediaId,
+            )
 
         beginHistorySession(mediaItem?.mediaId, forceNew = true)
 
@@ -7502,17 +7596,22 @@ class MusicService :
                     ?: currentItem?.mediaId
                     ?: currentMediaMetadata.value?.id
             }
+        val activeMediaIds =
+            buildSet {
+                activeMediaId?.let(::add)
+                crossfadeHandler?.activeMediaIds?.let(::addAll)
+            }
         if (::moduleDownloadUtil.isInitialized) {
-            moduleDownloadUtil.setActivePlaybackMediaId(activeMediaId)
+            moduleDownloadUtil.setActivePlaybackMediaIds(activeMediaIds)
         }
         if (::playerCacheEvictor.isInitialized) {
             val protectedCacheKeys =
                 buildSet {
-                    activeMediaId?.let(::add)
+                    addAll(activeMediaIds)
                     val moduleLookupIds =
                         buildSet {
+                            addAll(activeMediaIds)
                             if (activeMediaId != null) {
-                                add(activeMediaId)
                                 player.currentMediaItem?.mediaId?.takeIf(String::isNotEmpty)?.let(::add)
                                 currentMediaMetadata.value?.id?.takeIf(String::isNotEmpty)?.let(::add)
                             }
@@ -7533,6 +7632,8 @@ class MusicService :
 
         updateHistoryTrackingPlaybackState()
         if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
+            crossfadeSeekDiscontinuityGeneration++
+            crossfadeOutgoingSawReadyMediaId = null
             enqueueCurrentHistorySessionForFinalization()
             cancelCrossfade(resetVolume = true)
             if (playbackState == Player.STATE_ENDED &&
@@ -7545,6 +7646,27 @@ class MusicService :
                 onInfiniteQueueEnabled()
             }
         } else if (playbackState == Player.STATE_READY) {
+            crossfadeSeekDiscontinuityGeneration++
+            crossfadeOutgoingSawReadyMediaId =
+                resolveCrossfadeOutgoingSawReadyMediaId(
+                    playbackState = playbackState,
+                    currentMediaId = localPlayer.currentMediaItem?.mediaId,
+                )
+            scheduleCrossfade()
+        } else if (playbackState == Player.STATE_BUFFERING) {
+            val currentMediaId = localPlayer.currentMediaItem?.mediaId
+            if (
+                shouldAbortDeferredCrossfadeOnBuffering(
+                    playbackState = playbackState,
+                    sawReadyMediaId = crossfadeOutgoingSawReadyMediaId,
+                    currentMediaId = currentMediaId,
+                    hasDeferredPrepare = crossfadeHandler?.hasDeferredPrepare(localPlayer) == true,
+                )
+            ) {
+                crossfadeSuppressedMediaId = currentMediaId
+                crossfadeSeekDiscontinuityGeneration++
+                crossfadeOutgoingSawReadyMediaId = null
+            }
             scheduleCrossfade()
         }
 
@@ -7915,6 +8037,32 @@ class MusicService :
         val isSeekDiscontinuity =
             reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
         if (isSeekDiscontinuity) {
+            crossfadeOutgoingSawReadyMediaId =
+                resolveCrossfadeOutgoingSawReadyAfterDiscontinuity(
+                    reason = reason,
+                    playbackState = localPlayer.playbackState,
+                    currentSawReadyMediaId = crossfadeOutgoingSawReadyMediaId,
+                    currentMediaId = localPlayer.currentMediaItem?.mediaId,
+                )
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                val seekPlayer = localPlayer
+                val seekGeneration = ++crossfadeSeekDiscontinuityGeneration
+                seekPlayer
+                    .createMessage { _, _ ->
+                        crossfadeOutgoingSawReadyMediaId =
+                            resolveCrossfadeOutgoingSawReadyAfterSeekBarrier(
+                                expectedGeneration = seekGeneration,
+                                currentGeneration = crossfadeSeekDiscontinuityGeneration,
+                                samePlayer = localPlayer === seekPlayer,
+                                playbackState = localPlayer.playbackState,
+                                currentSawReadyMediaId = crossfadeOutgoingSawReadyMediaId,
+                                currentMediaId = localPlayer.currentMediaItem?.mediaId,
+                            )
+                    }.setLooper(seekPlayer.applicationLooper)
+                    .send()
+            } else {
+                crossfadeSeekDiscontinuityGeneration++
+            }
             crossfadeHandler?.finishFade()
         }
         scheduleCrossfade()
@@ -8321,12 +8469,28 @@ class MusicService :
         }
     }
 
-    private fun createPlayerCacheDataSourceFactory(cacheWriteEnabled: Boolean): CacheDataSource.Factory =
+    private fun isCrossfadeOutgoingWriteSuppressed(
+        playerRef: AtomicReference<ExoPlayer?>,
+        mediaId: String?,
+    ): Boolean {
+        val player = playerRef.get() ?: return false
+        return crossfadeHandler?.shouldSuppressOutgoingCacheWrite(player, mediaId) == true
+    }
+
+    private fun createPlayerCacheDataSourceFactory(
+        cacheWriteEnabled: Boolean,
+        playerRef: AtomicReference<ExoPlayer?>,
+        suppressedForCrossfade: Boolean = false,
+    ): CacheDataSource.Factory =
         CacheDataSource
             .Factory()
             .setCache(playerCache)
-            .setUpstreamDataSourceFactory(createResolvedUpstreamDataSourceFactory())
-            .apply {
+            .setUpstreamDataSourceFactory(
+                createResolvedUpstreamDataSourceFactory(
+                    playerRef = playerRef,
+                    forceSuppressedForCrossfade = suppressedForCrossfade,
+                ),
+            ).apply {
                 if (!cacheWriteEnabled) {
                     setCacheWriteDataSinkFactory(null)
                 }
@@ -8353,21 +8517,12 @@ class MusicService :
             maxSongCacheSizeMb = maxSongCacheSizeMb,
         ) || playerCache.mightHaveCachedData(StorageLocationRepository.cacheDirectory(this, StorageFolderKind.SONG_CACHE))
 
-    private fun createDataSourceFactory(): DataSource.Factory {
+    private fun createDataSourceFactory(playerRef: AtomicReference<ExoPlayer?>): DataSource.Factory {
         val downloadedFactory =
             CacheDataSource.Factory()
                 .setCache(downloadCache)
                 .setCacheWriteDataSinkFactory(null)
-        val streamingFactory = DataSource.Factory {
-            createPlayerCacheDataSourceFactory(
-                cacheWriteEnabled =
-                    shouldWriteToPlayerCache(
-                        lowDataModeActive = isLowDataModeActive(lowDataModeEnabled),
-                        maxSongCacheSizeMb = currentMaxSongCacheSizeMb(),
-                    ),
-            ).createDataSource()
-        }
-        val directFactory = createResolvedUpstreamDataSourceFactory()
+        val directFactory = createResolvedUpstreamDataSourceFactory(playerRef)
 
         return DataSource.Factory {
             SchemeRoutingDataSource { dataSpec ->
@@ -8395,7 +8550,19 @@ class MusicService :
                         }
                         when {
                             isDownloaded -> downloadedFactory
-                            usePlayerCache -> streamingFactory
+                            usePlayerCache -> {
+                                val suppressedForCrossfade = isCrossfadeOutgoingWriteSuppressed(playerRef, mediaId)
+                                createPlayerCacheDataSourceFactory(
+                                    cacheWriteEnabled =
+                                        shouldWriteToPlayerCache(
+                                            lowDataModeActive = lowDataModeActive,
+                                            maxSongCacheSizeMb = resolvedMaxSongCacheSizeMb,
+                                            suppressedForCrossfade = suppressedForCrossfade,
+                                        ),
+                                    playerRef = playerRef,
+                                    suppressedForCrossfade = suppressedForCrossfade,
+                                )
+                            }
                             else -> directFactory
                         }
                     }
@@ -8420,7 +8587,10 @@ class MusicService :
         return contentLength > 0L && isCached(mediaId, 0L, contentLength)
     }
 
-    private fun createResolvedUpstreamDataSourceFactory(): DataSource.Factory {
+    private fun createResolvedUpstreamDataSourceFactory(
+        playerRef: AtomicReference<ExoPlayer?>,
+        forceSuppressedForCrossfade: Boolean = false,
+    ): DataSource.Factory {
         val httpFactory = OkHttpDataSource.Factory(
             PlaybackHttpClient(this, mediaOkHttpClient),
         )
@@ -8428,7 +8598,14 @@ class MusicService :
             ChunkedDataSource(httpFactory.createDataSource(), CHUNK_LENGTH)
         }
         val mediaFactory = DefaultDataSource.Factory(this, chunkedFactory)
-        return ResolvingDataSource.Factory(mediaFactory, ::resolvePlaybackDataSpec)
+        return ResolvingDataSource.Factory(mediaFactory) { dataSpec ->
+            val suppressedForCrossfade =
+                forceSuppressedForCrossfade || isCrossfadeOutgoingWriteSuppressed(playerRef, dataSpec.key)
+            resolvePlaybackDataSpec(
+                dataSpec = dataSpec,
+                suppressedForCrossfade = suppressedForCrossfade,
+            )
+        }
     }
 
     private fun String?.toCastMimeType(): String? {
@@ -8487,7 +8664,10 @@ class MusicService :
     private fun ResolvedAudioStream.castMimeType(): String? =
         if (codecs.isBlank()) mimeType.toCastMimeType() else "$mimeType; codecs=\"$codecs\"".toCastMimeType()
 
-    private fun resolvePlaybackDataSpec(dataSpec: DataSpec): DataSpec {
+    private fun resolvePlaybackDataSpec(
+        dataSpec: DataSpec,
+        suppressedForCrossfade: Boolean = false,
+    ): DataSpec {
         if (dataSpec.uri.shouldBypassYouTubeResolver()) {
             return dataSpec
         }
@@ -8632,6 +8812,7 @@ class MusicService :
                 lowDataModeActive = lowDataModeActive,
                 maxSongCacheSizeMb = resolvedMaxSongCacheSizeMb,
                 hasExistingCachedSpans = cachedMetadata != null,
+                suppressedForCrossfade = suppressedForCrossfade,
             )
         ) {
             val mutations = ContentMetadataMutations()
@@ -8724,21 +8905,34 @@ class MusicService :
             }
         }.getOrDefault(false)
 
-    private fun createMediaSourceFactory(): androidx.media3.exoplayer.source.MediaSource.Factory =
-        ModuleMediaSourceFactory(
-            delegate = DefaultMediaSourceFactory(createDataSourceFactory(), DefaultExtractorsFactory()),
-            resolver = moduleAudio,
-            bindings = moduleBindings,
-            storage = moduleStorage,
-            completedDownload = { id ->
-                moduleDownloadUtil.downloadManager.downloadIndex.getDownload(id)?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED
+    private fun createMediaSourceFactory(
+        playerRef: AtomicReference<ExoPlayer?>,
+    ): androidx.media3.exoplayer.source.MediaSource.Factory =
+        CrossfadeDeferringMediaSourceFactory(
+            delegate =
+                ModuleMediaSourceFactory(
+                    delegate = DefaultMediaSourceFactory(createDataSourceFactory(playerRef), DefaultExtractorsFactory()),
+                    resolver = moduleAudio,
+                    bindings = moduleBindings,
+                    storage = moduleStorage,
+                    completedDownload = { id ->
+                        moduleDownloadUtil.downloadManager.downloadIndex.getDownload(id)?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED
+                    },
+                    selected = ::onModuleSourceOutcome,
+                    shouldWriteToCache = { mediaId ->
+                        shouldWriteToPlayerCache(
+                            lowDataModeActive = isLowDataModeActive(lowDataModeEnabled),
+                            maxSongCacheSizeMb = currentMaxSongCacheSizeMb(),
+                            suppressedForCrossfade = isCrossfadeOutgoingWriteSuppressed(playerRef, mediaId),
+                        )
+                    },
+                ),
+            shouldDeferPrepare = { mediaId ->
+                val player = playerRef.get()
+                player != null && crossfadeHandler?.shouldDeferOutgoingPrepare(player, mediaId) == true
             },
-            selected = ::onModuleSourceOutcome,
-            shouldWriteToCache = { _ ->
-                shouldWriteToPlayerCache(
-                    lowDataModeActive = isLowDataModeActive(lowDataModeEnabled),
-                    maxSongCacheSizeMb = currentMaxSongCacheSizeMb(),
-                )
+            registerDeferredPrepare = { listener ->
+                crossfadeHandler?.registerDeferredPrepareListener(playerRef.get(), listener) ?: {}
             },
         )
 
@@ -8784,6 +8978,7 @@ class MusicService :
                     buildSet {
                         add(mediaId)
                         currentMediaMetadata.value?.id?.takeIf(String::isNotEmpty)?.let(::add)
+                        crossfadeHandler?.activeMediaIds?.let(::addAll)
                         if (::playerCacheEvictor.isInitialized) {
                             addAll(playerCacheEvictor.protectedKeys)
                         }
@@ -8880,16 +9075,23 @@ class MusicService :
         }
     }
 
-    private fun createPrimaryLoadControl(): DefaultLoadControl =
-        DefaultLoadControl
-            .Builder()
-            .setBufferDurationsMs(
-                PRIMARY_MIN_BUFFER_MS,
-                PRIMARY_MAX_BUFFER_MS,
-                PRIMARY_BUFFER_FOR_PLAYBACK_MS,
-                PRIMARY_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
-            ).setPrioritizeTimeOverSizeThresholds(true)
-            .build()
+    private fun createPrimaryLoadControl(playerRef: AtomicReference<ExoPlayer?>): LoadControl =
+        CrossfadeAwareLoadControl(
+            delegate =
+                DefaultLoadControl
+                    .Builder()
+                    .setBufferDurationsMs(
+                        PRIMARY_MIN_BUFFER_MS,
+                        PRIMARY_MAX_BUFFER_MS,
+                        PRIMARY_BUFFER_FOR_PLAYBACK_MS,
+                        PRIMARY_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+                    ).setPrioritizeTimeOverSizeThresholds(true)
+                    .build(),
+            shouldDeferLoading = { windowIndex, mediaId ->
+                val player = playerRef.get()
+                player != null && crossfadeHandler?.shouldDeferOutgoingLoad(player, windowIndex, mediaId) == true
+            },
+        )
 
     private fun createRenderersFactory(smartMixProcessor: SmartMixAudioProcessor) =
         object : DefaultRenderersFactory(this) {
