@@ -20,17 +20,35 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import moe.rukamori.archivetune.constants.HideExplicitKey
 import moe.rukamori.archivetune.constants.HideVideoKey
+import moe.rukamori.archivetune.constants.SongSortType
 import moe.rukamori.archivetune.db.MusicDatabase
 import moe.rukamori.archivetune.db.entities.Song
 import moe.rukamori.archivetune.di.CacheInvalidationSignal
 import moe.rukamori.archivetune.di.DownloadCache
 import moe.rukamori.archivetune.di.PlayerCache
+import moe.rukamori.archivetune.di.resolveCachedSongTimestampMs
 import moe.rukamori.archivetune.extensions.coalesceWithinWindow
 import moe.rukamori.archivetune.extensions.filterExplicit
 import moe.rukamori.archivetune.extensions.filterVideo
 import moe.rukamori.archivetune.utils.dataStore
-import java.time.LocalDateTime
 import javax.inject.Inject
+
+data class CachedSongItem(
+    val song: Song,
+    val cachedAtMs: Long,
+)
+
+internal fun sortCachedSongItems(
+    items: List<CachedSongItem>,
+    sortType: SongSortType,
+    sortDescending: Boolean,
+): List<Song> =
+    when (sortType) {
+        SongSortType.CREATE_DATE -> items.sortedBy { it.cachedAtMs }
+        SongSortType.NAME -> items.sortedBy { it.song.song.title }
+        SongSortType.ARTIST -> items.sortedBy { entry -> entry.song.artists.joinToString(separator = "") { artist -> artist.name } }
+        SongSortType.PLAY_TIME -> items.sortedBy { it.song.song.totalPlayTime }
+    }.let { if (sortDescending) it.reversed() else it }.map { it.song }
 
 internal data class CacheFilterPreferences(
     val hideExplicit: Boolean,
@@ -59,8 +77,8 @@ class CachePlaylistViewModel
         @DownloadCache private val downloadCache: Cache,
         private val cacheInvalidationSignal: CacheInvalidationSignal,
     ) : ViewModel() {
-        private val _cachedSongs = MutableStateFlow<List<Song>>(emptyList())
-        val cachedSongs: StateFlow<List<Song>> = _cachedSongs
+        private val _cachedSongs = MutableStateFlow<List<CachedSongItem>>(emptyList())
+        val cachedSongs: StateFlow<List<CachedSongItem>> = _cachedSongs
 
         init {
             val filterPreferences =
@@ -95,22 +113,25 @@ class CachePlaylistViewModel
                     .chunked(SONG_QUERY_BATCH_SIZE)
                     .flatMap { ids -> database.getSongsByIds(ids) }
 
-            val completeSongs = songs.filter { it.isFullyCached() }
-
-            val cachedAt = LocalDateTime.now()
-            val undatedSongs = completeSongs.filter { it.song.dateDownload == null }
-            if (undatedSongs.isNotEmpty()) {
-                database.query {
-                    undatedSongs.forEach { update(it.song.copy(dateDownload = cachedAt)) }
-                }
-            }
+            val completeSongs =
+                songs
+                    .filter { it.isFullyCached() }
+                    .filterExplicit(filters.hideExplicit)
+                    .filterVideo(filters.hideVideo)
 
             _cachedSongs.value =
                 completeSongs
-                    .map { if (it.song.dateDownload == null) it.copy(song = it.song.copy(dateDownload = cachedAt)) else it }
-                    .sortedByDescending { it.song.dateDownload }
-                    .filterExplicit(filters.hideExplicit)
-                    .filterVideo(filters.hideVideo)
+                    .map { song ->
+                        CachedSongItem(
+                            song = song,
+                            cachedAtMs =
+                                resolveCachedSongTimestampMs(
+                                    cache = playerCache,
+                                    songId = song.id,
+                                    fallbackDateDownload = song.song.dateDownload,
+                                ),
+                        )
+                    }.sortedByDescending { it.cachedAtMs }
         }
 
         fun removeSongFromCache(songId: String) {

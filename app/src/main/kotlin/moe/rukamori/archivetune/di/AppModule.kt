@@ -349,7 +349,10 @@ object AppModule {
         LazyCache {
             SimpleCache(
                 StorageLocationRepository.cacheDirectory(context, StorageFolderKind.SONG_CACHE),
-                NotifyingCacheEvictor(playerCacheEvictor.createSessionEvictor(), cacheInvalidationSignal::notifyChanged),
+                NotifyingCacheEvictor(
+                    CacheCompletionTimestampEvictor(playerCacheEvictor.createSessionEvictor()),
+                    cacheInvalidationSignal::notifyChanged,
+                ),
                 databaseProvider,
             )
         }
