@@ -67,10 +67,10 @@ import moe.rukamori.archivetune.LocalPlayerAwareWindowInsets
 import moe.rukamori.archivetune.LocalPlayerConnection
 import moe.rukamori.archivetune.R
 import moe.rukamori.archivetune.constants.AppBarHeight
+import moe.rukamori.archivetune.constants.CacheSongSortDescendingKey
+import moe.rukamori.archivetune.constants.CacheSongSortTypeKey
 import moe.rukamori.archivetune.constants.HideExplicitKey
-import moe.rukamori.archivetune.constants.SongSortDescendingKey
 import moe.rukamori.archivetune.constants.SongSortType
-import moe.rukamori.archivetune.constants.SongSortTypeKey
 import moe.rukamori.archivetune.extensions.toMediaItem
 import moe.rukamori.archivetune.extensions.togglePlayPause
 import moe.rukamori.archivetune.playback.queues.ListQueue
@@ -90,7 +90,7 @@ import moe.rukamori.archivetune.ui.utils.backToMain
 import moe.rukamori.archivetune.utils.rememberEnumPreference
 import moe.rukamori.archivetune.utils.rememberPreference
 import moe.rukamori.archivetune.viewmodels.CachePlaylistViewModel
-import java.time.LocalDateTime
+import moe.rukamori.archivetune.viewmodels.sortCachedSongItems
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -110,36 +110,15 @@ fun CachePlaylistScreen(
 
     val (sortType, onSortTypeChange) =
         rememberEnumPreference(
-            SongSortTypeKey,
+            CacheSongSortTypeKey,
             SongSortType.CREATE_DATE,
         )
-    val (sortDescending, onSortDescendingChange) = rememberPreference(SongSortDescendingKey, true)
+    val (sortDescending, onSortDescendingChange) = rememberPreference(CacheSongSortDescendingKey, true)
     val hideExplicit by rememberPreference(key = HideExplicitKey, defaultValue = false)
 
     val wrappedSongs =
         remember(cachedSongs, sortType, sortDescending) {
-            val sortedSongs =
-                when (sortType) {
-                    SongSortType.CREATE_DATE -> {
-                        cachedSongs.sortedBy { it.song.dateDownload ?: LocalDateTime.MIN }
-                    }
-
-                    SongSortType.NAME -> {
-                        cachedSongs.sortedBy { it.song.title }
-                    }
-
-                    SongSortType.ARTIST -> {
-                        cachedSongs.sortedBy { song ->
-                            song.artists.joinToString(separator = "") { artist -> artist.name }
-                        }
-                    }
-
-                    SongSortType.PLAY_TIME -> {
-                        cachedSongs.sortedBy { it.song.totalPlayTime }
-                    }
-                }.let { if (sortDescending) it.reversed() else it }
-
-            sortedSongs.map { song -> ItemWrapper(song) }
+            sortCachedSongItems(cachedSongs, sortType, sortDescending).map { song -> ItemWrapper(song) }
         }.toMutableStateList()
 
     var selection by remember { mutableStateOf(false) }
@@ -349,8 +328,8 @@ fun CachePlaylistScreen(
                                                 playerConnection.playQueue(
                                                     ListQueue(
                                                         title = "Cache Songs",
-                                                        items = cachedSongs.map { it.toMediaItem() },
-                                                        startIndex = cachedSongs.indexOfFirst { it.id == songWrapper.item.id },
+                                                        items = cachedSongs.map { it.song.toMediaItem() },
+                                                        startIndex = cachedSongs.indexOfFirst { it.song.id == songWrapper.item.id },
                                                     ),
                                                 )
                                             }

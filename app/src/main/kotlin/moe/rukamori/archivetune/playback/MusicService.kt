@@ -176,6 +176,7 @@ import moe.rukamori.archivetune.constants.LastFMSessionKey
 import moe.rukamori.archivetune.constants.LastFMUseNowPlaying
 import moe.rukamori.archivetune.constants.ListenBrainzEnabledKey
 import moe.rukamori.archivetune.constants.ListenBrainzTokenKey
+import moe.rukamori.archivetune.constants.LowDataModeKey
 import moe.rukamori.archivetune.constants.MaxSongCacheSizeKey
 import moe.rukamori.archivetune.constants.MediaSessionConstants.CommandClosePlayback
 import moe.rukamori.archivetune.constants.MediaSessionConstants.CommandSeekBackIncrement
@@ -221,8 +222,14 @@ import moe.rukamori.archivetune.db.entities.RelatedSongMap
 import moe.rukamori.archivetune.db.entities.Song
 import moe.rukamori.archivetune.db.entities.SongEntity
 import moe.rukamori.archivetune.db.entities.needsRemoteFetch
+import moe.rukamori.archivetune.di.CacheInvalidationSignal
 import moe.rukamori.archivetune.di.DownloadCache
+import moe.rukamori.archivetune.di.DynamicLruCacheEvictor
+import moe.rukamori.archivetune.di.LazyCache
 import moe.rukamori.archivetune.di.PlayerCache
+import moe.rukamori.archivetune.di.matchesModuleCacheKeyFamily
+import moe.rukamori.archivetune.di.mightHaveCachedData
+import moe.rukamori.archivetune.di.trimCacheToBytes
 import moe.rukamori.archivetune.extensions.SilentHandler
 import moe.rukamori.archivetune.extensions.collect
 import moe.rukamori.archivetune.extensions.collectLatest
@@ -499,6 +506,14 @@ class MusicService :
     )
     private val remotePlaybackTrackingUrlCache = ConcurrentHashMap<String, String>()
     private val cacheBypassMediaIds = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var maxSongCacheSizeMb: Int = DEFAULT_MAX_SONG_CACHE_SIZE_MB
+    @Volatile
+    private var hasCollectedMaxSongCacheSize: Boolean = false
+    @Volatile
+    private var lowDataModeEnabled: Boolean = false
+    private val songRecoveryGate = PlaybackSongRecoveryGate()
     private val castMimeTypeCache = LruCache<String, String>(128)
     private val mediaOkHttpClient: OkHttpClient by lazy {
         OkHttpClient
@@ -854,8 +869,14 @@ class MusicService :
     lateinit var playerCache: Cache
 
     @Inject
+    lateinit var playerCacheEvictor: DynamicLruCacheEvictor
+
+    @Inject
     @DownloadCache
     lateinit var downloadCache: Cache
+
+    @Inject
+    lateinit var cacheInvalidationSignal: CacheInvalidationSignal
 
     private lateinit var localPlaybackPlayer: SwappableLocalPlayer
     val localPlayer: ExoPlayer
@@ -1290,6 +1311,11 @@ class MusicService :
             driver = dataStore[UsbBitPerfectDriverKey].toEnum(UsbBitPerfectDriver.ANDROID),
             allowFixedVolume = dataStore.get(UsbBitPerfectFixedVolumeKey, false),
         )
+        maxSongCacheSizeMb = dataStore.get(MaxSongCacheSizeKey, DEFAULT_MAX_SONG_CACHE_SIZE_MB)
+        lowDataModeEnabled = dataStore.get(LowDataModeKey, false)
+        if (::playerCacheEvictor.isInitialized) {
+            playerCacheEvictor.updateMaxSizeMegabytes(maxSongCacheSizeMb)
+        }
         localPlaybackPlayer =
             SwappableLocalPlayer(
                 buildLocalExoPlayer().apply {
@@ -1762,8 +1788,26 @@ class MusicService :
             }
 
         dataStore.data
+            .map { prefs -> prefs[LowDataModeKey] ?: false }
+            .distinctUntilChanged()
+            .collect(ioScope) { enabled ->
+                lowDataModeEnabled = enabled
+            }
+
+        dataStore.data
+            .map { prefs -> prefs[MaxSongCacheSizeKey] ?: DEFAULT_MAX_SONG_CACHE_SIZE_MB }
+            .distinctUntilChanged()
+            .collect(ioScope) { sizeMb ->
+                maxSongCacheSizeMb = sizeMb
+                hasCollectedMaxSongCacheSize = true
+                if (::playerCacheEvictor.isInitialized) {
+                    playerCacheEvictor.updateMaxSizeMegabytes(sizeMb)
+                }
+            }
+
+        dataStore.data
             .map { prefs ->
-                (prefs[SmartTrimmerKey] ?: false) to (prefs[MaxSongCacheSizeKey] ?: 1024)
+                (prefs[SmartTrimmerKey] ?: false) to (prefs[MaxSongCacheSizeKey] ?: DEFAULT_MAX_SONG_CACHE_SIZE_MB)
             }.debounce(300)
             .distinctUntilChanged()
             .collectLatest(ioScope) { (enabled, maxSongCacheSizeMb) ->
@@ -4150,15 +4194,57 @@ class MusicService :
             }
     }
 
+    private data class SongRecoveryOutcome(
+        val succeeded: Boolean,
+        val hasResolvedDuration: Boolean,
+    )
+
+    private fun notifyCacheInvalidationIfCached(mediaId: String) {
+        if (!::cacheInvalidationSignal.isInitialized || !::playerCache.isInitialized) return
+        if ((playerCache as? LazyCache<*>)?.isInitialized == false) return
+        val hasCachedSpans = runCatching { playerCache.getCachedSpans(mediaId).isNotEmpty() }.getOrDefault(false)
+        if (hasCachedSpans) {
+            cacheInvalidationSignal.notifyChanged()
+        }
+    }
+
+    private fun launchRecoverSong(
+        mediaId: String,
+        playbackData: YTPlayerUtils.PlaybackData? = null,
+        fallbackMetadata: MediaMetadata? = null,
+    ) {
+        if (!songRecoveryGate.tryAcquire(mediaId, hasPlaybackData = playbackData != null)) {
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            var succeeded = false
+            var hasResolvedDuration = false
+            try {
+                val outcome = recoverSong(mediaId, playbackData, fallbackMetadata)
+                succeeded = outcome.succeeded
+                hasResolvedDuration = outcome.hasResolvedDuration
+            } finally {
+                songRecoveryGate.finish(
+                    mediaId = mediaId,
+                    succeeded = succeeded,
+                    hasResolvedDuration = hasResolvedDuration,
+                )
+            }
+        }
+    }
+
     private suspend fun recoverSong(
         mediaId: String,
         playbackData: YTPlayerUtils.PlaybackData? = null,
-    ) {
+        fallbackMetadata: MediaMetadata? = null,
+    ): SongRecoveryOutcome {
         val song = database.song(mediaId).first()
         val mediaMetadata =
-            withContext(Dispatchers.Main) {
-                player.findNextMediaItemById(mediaId)?.metadata
-            } ?: return
+            fallbackMetadata
+                ?: withContext(Dispatchers.Main) {
+                    player.findNextMediaItemById(mediaId)?.metadata
+                }
+                ?: return SongRecoveryOutcome(succeeded = false, hasResolvedDuration = false)
         val duration =
             song?.song?.duration?.takeIf { it != -1 }
                 ?: mediaMetadata.duration.takeIf { it != -1 }
@@ -4169,19 +4255,36 @@ class MusicService :
                         ?.videoDetails
                 )?.lengthSeconds?.toInt()
                 ?: -1
-        database.query {
-            if (song == null) {
+        var insertedNewSong = false
+        database.withTransaction {
+            val latestSong = getSongById(mediaId)
+            if (latestSong == null) {
                 insert(mediaMetadata.copy(duration = duration))
-            } else if (song.song.duration == -1) {
-                update(song.song.copy(duration = duration))
+                insertedNewSong = true
+            } else if (latestSong.song.duration == -1 && duration > 0) {
+                update(latestSong.song.copy(duration = duration))
             }
         }
-        if (mediaMetadata.isPodcast) return
+        if (insertedNewSong) {
+            notifyCacheInvalidationIfCached(mediaId)
+        }
+        val hasResolvedDuration = duration > 0
+        if (mediaMetadata.isPodcast) {
+            return SongRecoveryOutcome(succeeded = true, hasResolvedDuration = hasResolvedDuration)
+        }
         if (!database.hasRelatedSongs(mediaId)) {
             val relatedEndpoint =
                 YouTube.next(WatchEndpoint(videoId = mediaId)).getOrNull()?.relatedEndpoint
-                    ?: return
-            val relatedPage = YouTube.related(relatedEndpoint).getOrNull() ?: return
+                    ?: return SongRecoveryOutcome(
+                        succeeded = false,
+                        hasResolvedDuration = hasResolvedDuration,
+                    )
+            val relatedPage =
+                YouTube.related(relatedEndpoint).getOrNull()
+                    ?: return SongRecoveryOutcome(
+                        succeeded = false,
+                        hasResolvedDuration = hasResolvedDuration,
+                    )
             database.query {
                 relatedPage.songs
                     .map(SongItem::toMediaMetadata)
@@ -4194,6 +4297,7 @@ class MusicService :
                     }.forEach(::insert)
             }
         }
+        return SongRecoveryOutcome(succeeded = true, hasResolvedDuration = hasResolvedDuration)
     }
 
     fun playQueue(
@@ -4888,6 +4992,12 @@ class MusicService :
         player.playWhenReady = false
         player.stop()
         player.clearMediaItems()
+        if (::moduleDownloadUtil.isInitialized) {
+            moduleDownloadUtil.setActivePlaybackMediaId(null)
+        }
+        if (::playerCacheEvictor.isInitialized) {
+            playerCacheEvictor.setProtectedKey(null)
+        }
         abandonAudioFocus()
         closeAudioEffectSession()
         consecutivePlaybackErr = 0
@@ -7159,19 +7269,26 @@ class MusicService :
         mediaMetadata: moe.rukamori.archivetune.models.MediaMetadata?,
     ): Long? =
         try {
-            database.withTransaction {
-                if (song(mediaId).first() == null && mediaMetadata != null) {
-                    insert(mediaMetadata)
-                }
+            var insertedNewSong = false
+            val eventId =
+                database.withTransaction {
+                    if (getSongById(mediaId) == null && mediaMetadata != null) {
+                        insert(mediaMetadata)
+                        insertedNewSong = true
+                    }
 
-                insert(
-                    Event(
-                        songId = mediaId,
-                        timestamp = LocalDateTime.now(),
-                        playTime = playTimeMs,
-                    ),
-                ).takeIf { it > 0L }
+                    insert(
+                        Event(
+                            songId = mediaId,
+                            timestamp = LocalDateTime.now(),
+                            playTime = playTimeMs,
+                        ),
+                    ).takeIf { it > 0L }
+                }
+            if (insertedNewSong) {
+                notifyCacheInvalidationIfCached(mediaId)
             }
+            eventId
         } catch (_: SQLException) {
             null
         } catch (throwable: Throwable) {
@@ -7314,6 +7431,15 @@ class MusicService :
 
         val timelineEmpty = player.currentTimeline.isEmpty || player.mediaItemCount == 0 || player.currentMediaItem == null
         currentMediaMetadata.value = if (timelineEmpty) null else (mediaItem?.metadata ?: player.currentMetadata)
+        syncActivePlaybackMediaIdWithDownloads()
+        currentMediaMetadata.value?.let { activeMetadata ->
+            if (!isCurrentPlaybackItemLocal(activeMetadata)) {
+                launchRecoverSong(
+                    mediaId = activeMetadata.id,
+                    fallbackMetadata = activeMetadata,
+                )
+            }
+        }
 
         widgetUpdater.update()
 
@@ -7400,10 +7526,49 @@ class MusicService :
         return downloadCache.getCachedSpans(selection.cacheKey).sumOf { span -> span.length.coerceAtLeast(0L) }
     }
 
+    private fun syncActivePlaybackMediaIdWithDownloads() {
+        if (!::player.isInitialized) return
+        val activeMediaId =
+            if (
+                player.playbackState == Player.STATE_IDLE ||
+                player.playbackState == Player.STATE_ENDED ||
+                player.mediaItemCount == 0
+            ) {
+                null
+            } else {
+                val currentItem = player.currentMediaItem
+                currentItem?.localConfiguration?.customCacheKey
+                    ?: currentItem?.mediaId
+                    ?: currentMediaMetadata.value?.id
+            }
+        if (::moduleDownloadUtil.isInitialized) {
+            moduleDownloadUtil.setActivePlaybackMediaId(activeMediaId)
+        }
+        if (::playerCacheEvictor.isInitialized) {
+            val protectedCacheKeys =
+                buildSet {
+                    activeMediaId?.let(::add)
+                    val moduleLookupIds =
+                        buildSet {
+                            if (activeMediaId != null) {
+                                add(activeMediaId)
+                                player.currentMediaItem?.mediaId?.takeIf(String::isNotEmpty)?.let(::add)
+                                currentMediaMetadata.value?.id?.takeIf(String::isNotEmpty)?.let(::add)
+                            }
+                        }
+                    for (id in moduleLookupIds) {
+                        activeModuleAudio[id]?.cacheKey?.takeIf(String::isNotEmpty)?.let(::add)
+                    }
+                }
+            playerCacheEvictor.setProtectedKeys(protectedCacheKeys)
+        }
+    }
+
     override fun onPlaybackStateChanged(
         @Player.State playbackState: Int,
     ) {
         super.onPlaybackStateChanged(playbackState)
+        syncActivePlaybackMediaIdWithDownloads()
 
         updateHistoryTrackingPlaybackState()
         if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
@@ -7769,6 +7934,15 @@ class MusicService :
                 }
             }
         }
+        if (events.containsAny(
+                Player.EVENT_MEDIA_ITEM_TRANSITION,
+                Player.EVENT_PLAYBACK_STATE_CHANGED,
+                Player.EVENT_TIMELINE_CHANGED,
+                Player.EVENT_POSITION_DISCONTINUITY,
+            )
+        ) {
+            syncActivePlaybackMediaIdWithDownloads()
+        }
     }
 
     override fun onPositionDiscontinuity(
@@ -7989,10 +8163,25 @@ class MusicService :
                 val refreshed =
                     withContext(Dispatchers.IO) {
                         if (category == ModulePlaybackErrorCategory.PARSING || category == ModulePlaybackErrorCategory.DECODING) {
-                            try {
-                                playerCache.removeResource(selection.cacheKey)
-                            } catch (failure: IOException) {
-                                Timber.tag("MusicService").w(failure, "Failed to remove module stream cache for %s", mediaId)
+                            val keysToRemove =
+                                try {
+                                    playerCache.keys
+                                        .toList()
+                                        .filter { key -> matchesModuleCacheKeyFamily(key, selection.cacheKey) }
+                                } catch (cancellation: CancellationException) {
+                                    throw cancellation
+                                } catch (failure: Exception) {
+                                    Timber.tag("MusicService").w(failure, "Failed to snapshot module stream cache keys for %s", mediaId)
+                                    emptyList()
+                                }
+                            for (key in keysToRemove) {
+                                try {
+                                    playerCache.removeResource(key)
+                                } catch (cancellation: CancellationException) {
+                                    throw cancellation
+                                } catch (failure: Exception) {
+                                    Timber.tag("MusicService").w(failure, "Failed to remove module stream cache key %s for %s", key, mediaId)
+                                }
                             }
                         }
                         moduleAudio.retry(selection, failure.copy(attempt = step.attempt))
@@ -8161,36 +8350,13 @@ class MusicService :
 
         withContext(Dispatchers.IO) {
             val cacheDir = StorageLocationRepository.cacheDirectory(this@MusicService, StorageFolderKind.SONG_CACHE)
-            val currentSpace = runCatching { playerCache.cacheSpace }.getOrNull() ?: 0L
-            var totalBytes = if (currentSpace > 0L) currentSpace else cacheDir.directorySizeBytes()
-            if (totalBytes <= limitBytes) return@withContext
-
-            data class Candidate(
-                val key: String,
-                val lastTouchTimestamp: Long,
-                val sizeBytes: Long,
+            trimCacheToBytes(
+                cache = playerCache,
+                limitBytes = limitBytes,
+                protectedKeys = if (::playerCacheEvictor.isInitialized) playerCacheEvictor.protectedKeys else emptySet(),
+                fallbackTotalBytes = { cacheDir.directorySizeBytes() },
+                isCancelled = { !isActive },
             )
-
-            val candidates =
-                runCatching {
-                    playerCache.keys
-                        .mapNotNull { key ->
-                            runCatching {
-                                val spans = playerCache.getCachedSpans(key)
-                                if (spans.isEmpty()) return@runCatching null
-                                val oldestTouch = spans.minOf { it.lastTouchTimestamp }
-                                val sizeBytes = spans.sumOf { it.length }
-                                Candidate(key = key, lastTouchTimestamp = oldestTouch, sizeBytes = sizeBytes)
-                            }.getOrNull()
-                        }.sortedBy { it.lastTouchTimestamp }
-                }.getOrNull().orEmpty()
-
-            for (candidate in candidates) {
-                if (totalBytes <= limitBytes) break
-                val removedSize = candidate.sizeBytes.coerceAtLeast(0L)
-                runCatching { playerCache.removeResource(candidate.key) }
-                totalBytes -= removedSize
-            }
         }
     }
 
@@ -8205,6 +8371,27 @@ class MusicService :
                 }
             }.setFlags(FLAG_IGNORE_CACHE_ON_ERROR)
 
+    private fun currentMaxSongCacheSizeMb(): Int =
+        if (hasCollectedMaxSongCacheSize) {
+            maxSongCacheSizeMb
+        } else {
+            dataStore.get(MaxSongCacheSizeKey, DEFAULT_MAX_SONG_CACHE_SIZE_MB).also { resolved ->
+                maxSongCacheSizeMb = resolved
+                if (::playerCacheEvictor.isInitialized) {
+                    playerCacheEvictor.updateMaxSizeMegabytes(resolved)
+                }
+            }
+        }
+
+    private fun canUsePlayerCacheForPlayback(
+        maxSongCacheSizeMb: Int,
+        lowDataModeActive: Boolean,
+    ): Boolean =
+        shouldWriteToPlayerCache(
+            lowDataModeActive = lowDataModeActive,
+            maxSongCacheSizeMb = maxSongCacheSizeMb,
+        ) || playerCache.mightHaveCachedData(StorageLocationRepository.cacheDirectory(this, StorageFolderKind.SONG_CACHE))
+
     private fun createDataSourceFactory(): DataSource.Factory {
         val downloadedFactory =
             CacheDataSource.Factory()
@@ -8212,7 +8399,11 @@ class MusicService :
                 .setCacheWriteDataSinkFactory(null)
         val streamingFactory = DataSource.Factory {
             createPlayerCacheDataSourceFactory(
-                cacheWriteEnabled = !isLowDataModeActive(),
+                cacheWriteEnabled =
+                    shouldWriteToPlayerCache(
+                        lowDataModeActive = isLowDataModeActive(lowDataModeEnabled),
+                        maxSongCacheSizeMb = currentMaxSongCacheSizeMb(),
+                    ),
             ).createDataSource()
         }
         val directFactory = createResolvedUpstreamDataSourceFactory()
@@ -8223,22 +8414,43 @@ class MusicService :
                 when {
                     dataSpec.uri.shouldBypassPlayerCache() || (mediaId != null && mediaId in cacheBypassMediaIds) -> directFactory
                     else -> {
+                        val isDownloaded = mediaId != null && downloadCache.isFullyCached(mediaId)
+                        val resolvedMaxSongCacheSizeMb = currentMaxSongCacheSizeMb()
+                        val lowDataModeActive = isLowDataModeActive(lowDataModeEnabled)
+                        val usePlayerCache =
+                            !isDownloaded &&
+                                canUsePlayerCacheForPlayback(
+                                    maxSongCacheSizeMb = resolvedMaxSongCacheSizeMb,
+                                    lowDataModeActive = lowDataModeActive,
+                                )
                         if (mediaId != null) {
-                            database.getFormatByIdBlocking(mediaId)?.let { format ->
-                                format.toCastMimeType()?.let { castMimeTypeCache.put(mediaId, it) }
-                                audioNormalizationFactorCache[mediaId] =
-                                    calculateAudioNormalizationFactor(format, normalizeAudio = true)
+                            if (isDownloaded ||
+                                dataSpec.uri.shouldBypassYouTubeResolver() ||
+                                (usePlayerCache && playerCache.getCachedSpans(mediaId).isNotEmpty())
+                            ) {
+                                warmFormatCachesIfNeeded(mediaId)
                             }
-                            scope.launch(Dispatchers.IO) { recoverSong(mediaId) }
+                            launchRecoverSong(mediaId)
                         }
-                        if (mediaId != null && downloadCache.isFullyCached(mediaId)) {
-                            downloadedFactory
-                        } else {
-                            streamingFactory
+                        when {
+                            isDownloaded -> downloadedFactory
+                            usePlayerCache -> streamingFactory
+                            else -> directFactory
                         }
                     }
                 }
             }
+        }
+    }
+
+    private fun warmFormatCachesIfNeeded(mediaId: String) {
+        if (castMimeTypeCache.get(mediaId) != null && audioNormalizationFactorCache.containsKey(mediaId)) {
+            return
+        }
+        database.getFormatByIdBlocking(mediaId)?.let { format ->
+            format.toCastMimeType()?.let { castMimeTypeCache.put(mediaId, it) }
+            audioNormalizationFactorCache[mediaId] =
+                calculateAudioNormalizationFactor(format, normalizeAudio = true)
         }
     }
 
@@ -8284,7 +8496,7 @@ class MusicService :
         val uri = localConfiguration.uri
         if (uri.shouldBypassYouTubeResolver()) return mediaItem
         val mediaId = localConfiguration.customCacheKey ?: mediaItem.mediaId
-        val lowDataModeActive = isLowDataModeActive()
+        val lowDataModeActive = isLowDataModeActive(lowDataModeEnabled)
         val request =
             AudioStreamRequest(
                 mediaId = mediaId,
@@ -8324,8 +8536,13 @@ class MusicService :
             format.toCastMimeType()?.let { castMimeTypeCache.put(mediaId, it) }
             audioNormalizationFactorCache[mediaId] = calculateAudioNormalizationFactor(format, normalizeAudio = true)
         }
+        val resolvedMaxSongCacheSizeMb = currentMaxSongCacheSizeMb()
+        val lowDataModeActive = isLowDataModeActive(lowDataModeEnabled)
         val cachedMetadata =
-            if (mediaId !in cacheBypassMediaIds && playerCache.getCachedSpans(mediaId).isNotEmpty()) {
+            if (mediaId !in cacheBypassMediaIds &&
+                canUsePlayerCacheForPlayback(resolvedMaxSongCacheSizeMb, lowDataModeActive) &&
+                playerCache.getCachedSpans(mediaId).isNotEmpty()
+            ) {
                 playerCache.getContentMetadata(mediaId)
             } else {
                 null
@@ -8335,7 +8552,6 @@ class MusicService :
                 ?: storedFormat?.itag?.takeIf { it > 0 }
         }
 
-        val lowDataModeActive = isLowDataModeActive()
         var resolvedRequestHeaders: Map<String, String> = emptyMap()
         val playbackData =
             runCatching {
@@ -8450,7 +8666,13 @@ class MusicService :
         ) {
             throw Cache.CacheException("Cached audio does not match the resolved stream")
         }
-        if (mediaId !in cacheBypassMediaIds) {
+        if (shouldPersistPlayerCacheMetadata(
+                cacheBypassed = mediaId in cacheBypassMediaIds,
+                lowDataModeActive = lowDataModeActive,
+                maxSongCacheSizeMb = resolvedMaxSongCacheSizeMb,
+                hasExistingCachedSpans = cachedMetadata != null,
+            )
+        ) {
             val mutations = ContentMetadataMutations()
                 .set(PLAYBACK_FORMAT_ID_METADATA_KEY, format.itag.toLong())
             if (resolvedContentLength > 0L) {
@@ -8497,7 +8719,7 @@ class MusicService :
                 formatEntity,
             )
         }
-        scope.launch(Dispatchers.IO) { recoverSong(mediaId, nonNullPlayback) }
+        launchRecoverSong(mediaId, nonNullPlayback)
 
         val streamUrl = nonNullPlayback.streamUrl
 
@@ -8551,6 +8773,12 @@ class MusicService :
                 moduleDownloadUtil.downloadManager.downloadIndex.getDownload(id)?.state == androidx.media3.exoplayer.offline.Download.STATE_COMPLETED
             },
             selected = ::onModuleSourceOutcome,
+            shouldWriteToCache = { _ ->
+                shouldWriteToPlayerCache(
+                    lowDataModeActive = isLowDataModeActive(lowDataModeEnabled),
+                    maxSongCacheSizeMb = currentMaxSongCacheSizeMb(),
+                )
+            },
         )
 
     private fun onModuleSourceOutcome(mediaId: String, outcome: ModuleSourceOutcome) {
@@ -8564,7 +8792,7 @@ class MusicService :
         when (outcome) {
             is ModuleSourceOutcome.Selected -> onModuleAudioSelected(mediaId, outcome.selection)
             is ModuleSourceOutcome.Fallback, ModuleSourceOutcome.Bypassed -> onModuleAudioSelected(mediaId, null)
-            is ModuleSourceOutcome.Failed -> Unit
+            is ModuleSourceOutcome.Failed -> if (outcome.selection == null) onModuleAudioSelected(mediaId, null)
         }
     }
 
@@ -8591,14 +8819,31 @@ class MusicService :
         } else {
             activeModuleAudio[mediaId] = selection
             if (activeModuleAudio.size > 256) {
-                activeModuleAudio.keys.filter { it != mediaId }.take(activeModuleAudio.size - 256).forEach(activeModuleAudio::remove)
+                val keepIds =
+                    buildSet {
+                        add(mediaId)
+                        currentMediaMetadata.value?.id?.takeIf(String::isNotEmpty)?.let(::add)
+                        if (::playerCacheEvictor.isInitialized) {
+                            addAll(playerCacheEvictor.protectedKeys)
+                        }
+                    }
+                activeModuleAudio.keys
+                    .filter { it !in keepIds }
+                    .take((activeModuleAudio.size - 256).coerceAtLeast(0))
+                    .forEach(activeModuleAudio::remove)
             }
             remotePlaybackTrackingUrlCache.remove(mediaId)
             audioNormalizationFactorCache[mediaId] = 1f
             selection.stream.mimeType.toCastMimeType()?.let { castMimeTypeCache.put(mediaId, it) }
+            if (::playerCacheEvictor.isInitialized) {
+                playerCacheEvictor.protectAdditionalKeyIfPresent(mediaId, selection.cacheKey)
+            }
             scope.launch {
                 if (currentMediaMetadata.value?.id == mediaId) normalizeFactor.value = 1f
             }
+        }
+        scope.launch {
+            syncActivePlaybackMediaIdWithDownloads()
         }
     }
 
@@ -9186,8 +9431,15 @@ class MusicService :
             player.release()
         } catch (_: Exception) {
         }
+        if (::moduleDownloadUtil.isInitialized) {
+            moduleDownloadUtil.setActivePlaybackMediaId(null)
+        }
+        if (::playerCacheEvictor.isInitialized) {
+            playerCacheEvictor.setProtectedKey(null)
+        }
         nextStreamPreloader.cancel()
         scopeJob.cancel()
+        songRecoveryGate.clear()
     }
 
     override fun onBind(intent: Intent?): android.os.IBinder? {
@@ -9482,6 +9734,7 @@ class MusicService :
         private const val DISCORD_HOLD_TIMEOUT_MS = 7_000L
         private const val MAX_OFFICIAL_AUDIO_SOURCES = 256
         private const val OFFICIAL_AUDIO_CURRENT_ITEM_SWAP_WINDOW_MS = 5_000L
+        private const val DEFAULT_MAX_SONG_CACHE_SIZE_MB = 1024
         const val CHANNEL_ID = "music_channel_01"
         const val ACTION_MEDIA_NOTIFICATION_DISMISSED =
             "moe.rukamori.archivetune.action.MEDIA_NOTIFICATION_DISMISSED"
@@ -9493,7 +9746,6 @@ class MusicService :
         private const val TOGETHER_INACTIVITY_NOTIFICATION_ID = 892
         private const val TOGETHER_HOST_INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000L
         const val ERROR_CODE_NO_STREAM = 1000001
-        private const val PLAYBACK_FORMAT_ID_METADATA_KEY = "archivetune_playback_format_id"
         const val CHUNK_LENGTH = 8 * 1024 * 1024L
         val RETRYABLE_STREAM_RESPONSE_CODES = setOf(403, 404, 410, 416)
         const val PERSISTENT_QUEUE_FILE = "persistent_queue.data"

@@ -46,6 +46,11 @@ import java.io.InterruptedIOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
+internal fun modulePlaybackCacheFlags(
+    download: Boolean,
+    offline: Boolean,
+): Int = if (!download && !offline) CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR else 0
+
 @Singleton
 class ModuleMediaStorage @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -65,10 +70,21 @@ class ModuleMediaStorage @Inject constructor(
                 request.newBuilder().removeHeader("Authorization").removeHeader("Cookie").removeHeader("Proxy-Authorization").build() else request)
         }.build()
 
-    fun mediaSource(item: MediaItem, selection: ModuleAudioSelection, offline: Boolean): MediaSource {
+    fun mediaSource(
+        item: MediaItem,
+        selection: ModuleAudioSelection,
+        offline: Boolean,
+        shouldWriteToCache: () -> Boolean = { !context.isLowDataModeActive() },
+    ): MediaSource {
         val providerItem = item.buildUpon().setUri(selection.stream.url).setMimeType(selection.stream.mimeType)
             .setCustomCacheKey(if (segmented(selection)) null else selection.cacheKey).build()
-        return DefaultMediaSourceFactory(context).setDataSourceFactory(cacheFactory(selection, download = offline, offline = offline))
+        val dataSourceFactory =
+            if (offline) {
+                cacheFactory(selection, download = true, offline = true, allowCacheWrite = false)
+            } else {
+                playbackDataSourceFactory(selection, shouldWriteToCache)
+            }
+        return DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory)
             .createMediaSource(providerItem)
     }
 
@@ -76,7 +92,7 @@ class ModuleMediaStorage @Inject constructor(
         val providerRequest = DownloadRequest.Builder(request.id, android.net.Uri.parse(selection.stream.url))
             .setMimeType(selection.stream.mimeType).setData(request.data)
             .setCustomCacheKey(if (segmented(selection)) null else selection.cacheKey).build()
-        return DefaultDownloaderFactory(cacheFactory(selection, download = true, offline = false), Executor { it.run() })
+        return DefaultDownloaderFactory(cacheFactory(selection, download = true, offline = false, allowCacheWrite = true), Executor { it.run() })
             .createDownloader(providerRequest)
     }
 
@@ -96,36 +112,110 @@ class ModuleMediaStorage @Inject constructor(
         }
     }
 
-    private fun cacheFactory(selection: ModuleAudioSelection, download: Boolean, offline: Boolean): CacheDataSource.Factory {
+    private fun cacheFactory(
+        selection: ModuleAudioSelection,
+        download: Boolean,
+        offline: Boolean,
+        allowCacheWrite: Boolean,
+    ): CacheDataSource.Factory {
         val session = StreamSession(selection, download && !offline)
-        return CacheDataSource.Factory().setCache(if (download) downloadCache else playerCache)
-            .setCacheKeyFactory(CacheKeyFactory { dataSpec ->
-                if (!segmented(selection)) selection.cacheKey else {
-                    if (session.isRoot(dataSpec.uri.toString())) session.manifestCacheKey(renew = !offline) else {
-                        val hash = MessageDigest.getInstance("SHA-256").digest(dataSpec.uri.toString().toByteArray())
-                            .joinToString("") { "%02x".format(it.toInt() and 255) }
-                        "${selection.cacheKey}:$hash"
-                    }
-                }
-            }).apply {
-                if (offline) { setUpstreamDataSourceFactory(null); setCacheWriteDataSinkFactory(null) }
-                else {
-                    val permitted = selection.stream.allowedDomains.takeIf { it.isNotEmpty() }?.let { domains ->
-                        val policy = ModuleNetworkPermissions(domains)
-                        client.newBuilder().cookieJar(moduleStreamCookieJar(context, selection.module.id)).addNetworkInterceptor { chain ->
-                            try { policy.requireAllowed(chain.request().url.toString()) }
-                            catch (error: ModuleException) { throw java.io.IOException("Module network permission denied", error) }
-                            chain.proceed(chain.request())
-                        }.build()
-                    } ?: client
-                    val network = OkHttpDataSource.Factory(permitted)
-                    setUpstreamDataSourceFactory(ResolvingDataSource.Factory(DataSource.Factory {
-                        InlineManifestDataSource(network, session::manifest)
-                    }, session::resolve))
-                }
-                if (!download && context.isLowDataModeActive()) setCacheWriteDataSinkFactory(null)
-            }
+        val keyFactory = cacheKeyFactory(selection, session, offline)
+        val upstreamFactory = if (offline) null else createUpstreamDataSourceFactory(selection, session)
+        val canWrite = allowCacheWrite && !offline && (download || !context.isLowDataModeActive())
+        return createCacheDataSourceFactory(
+            cache = if (download) downloadCache else playerCache,
+            keyFactory = keyFactory,
+            upstreamFactory = upstreamFactory,
+            allowCacheWrite = canWrite,
+            flags = modulePlaybackCacheFlags(download = download, offline = offline),
+        )
     }
+
+    private fun playbackDataSourceFactory(
+        selection: ModuleAudioSelection,
+        shouldWriteToCache: () -> Boolean,
+    ): DataSource.Factory {
+        val session = StreamSession(selection, persist = false)
+        val keyFactory = cacheKeyFactory(selection, session, offline = false)
+        val upstreamFactory = createUpstreamDataSourceFactory(selection, session)
+        val playbackFlags = modulePlaybackCacheFlags(download = false, offline = false)
+        val writableFactory =
+            createCacheDataSourceFactory(
+                cache = playerCache,
+                keyFactory = keyFactory,
+                upstreamFactory = upstreamFactory,
+                allowCacheWrite = true,
+                flags = playbackFlags,
+            )
+        val readOnlyFactory =
+            createCacheDataSourceFactory(
+                cache = playerCache,
+                keyFactory = keyFactory,
+                upstreamFactory = upstreamFactory,
+                allowCacheWrite = false,
+                flags = playbackFlags,
+            )
+        return DataSource.Factory {
+            DynamicWritePolicyDataSource(
+                writableFactory = writableFactory,
+                readOnlyFactory = readOnlyFactory,
+                shouldWriteToCache = shouldWriteToCache,
+            )
+        }
+    }
+
+    private fun cacheKeyFactory(
+        selection: ModuleAudioSelection,
+        session: StreamSession,
+        offline: Boolean,
+    ): CacheKeyFactory =
+        CacheKeyFactory { dataSpec ->
+            if (!segmented(selection)) {
+                selection.cacheKey
+            } else if (session.isRoot(dataSpec.uri.toString())) {
+                session.manifestCacheKey(renew = !offline)
+            } else {
+                val hash = MessageDigest.getInstance("SHA-256").digest(dataSpec.uri.toString().toByteArray())
+                    .joinToString("") { "%02x".format(it.toInt() and 255) }
+                "${selection.cacheKey}:$hash"
+            }
+        }
+
+    private fun createUpstreamDataSourceFactory(
+        selection: ModuleAudioSelection,
+        session: StreamSession,
+    ): DataSource.Factory {
+        val permitted = selection.stream.allowedDomains.takeIf { it.isNotEmpty() }?.let { domains ->
+            val policy = ModuleNetworkPermissions(domains)
+            client.newBuilder().cookieJar(moduleStreamCookieJar(context, selection.module.id)).addNetworkInterceptor { chain ->
+                try { policy.requireAllowed(chain.request().url.toString()) }
+                catch (error: ModuleException) { throw java.io.IOException("Module network permission denied", error) }
+                chain.proceed(chain.request())
+            }.build()
+        } ?: client
+        val network = OkHttpDataSource.Factory(permitted)
+        return ResolvingDataSource.Factory(DataSource.Factory {
+            InlineManifestDataSource(network, session::manifest)
+        }, session::resolve)
+    }
+
+    private fun createCacheDataSourceFactory(
+        cache: Cache,
+        keyFactory: CacheKeyFactory,
+        upstreamFactory: DataSource.Factory?,
+        allowCacheWrite: Boolean,
+        flags: Int,
+    ): CacheDataSource.Factory =
+        CacheDataSource.Factory()
+            .setCache(cache)
+            .setCacheKeyFactory(keyFactory)
+            .setFlags(flags)
+            .apply {
+                setUpstreamDataSourceFactory(upstreamFactory)
+                if (!allowCacheWrite) {
+                    setCacheWriteDataSinkFactory(null)
+                }
+            }
 
     private inner class StreamSession(private val initial: ModuleAudioSelection, private val persist: Boolean) {
         @Volatile private var current = initial
@@ -210,4 +300,57 @@ private class InlineManifestDataSource(
     override fun getUri(): android.net.Uri? = active?.uri
     override fun getResponseHeaders(): Map<String, List<String>> = active?.responseHeaders.orEmpty()
     override fun close() { val source = active; active = null; source?.close() }
+}
+
+internal class DynamicWritePolicyDataSource(
+    private val writableFactory: DataSource.Factory,
+    private val readOnlyFactory: DataSource.Factory,
+    private val shouldWriteToCache: () -> Boolean,
+) : DataSource {
+    private var writableSource: DataSource? = null
+    private var readOnlySource: DataSource? = null
+    private var active: DataSource? = null
+    private val listeners = ArrayList<TransferListener>()
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        if (transferListener !in listeners) {
+            listeners.add(transferListener)
+            writableSource?.addTransferListener(transferListener)
+            readOnlySource?.addTransferListener(transferListener)
+        }
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        check(active == null)
+        val source =
+            if (shouldWriteToCache()) {
+                writableSource ?: writableFactory.createDataSource().also { created ->
+                    listeners.forEach(created::addTransferListener)
+                    writableSource = created
+                }
+            } else {
+                readOnlySource ?: readOnlyFactory.createDataSource().also { created ->
+                    listeners.forEach(created::addTransferListener)
+                    readOnlySource = created
+                }
+            }
+        active = source
+        return source.open(dataSpec)
+    }
+
+    override fun read(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int = checkNotNull(active).read(buffer, offset, length)
+
+    override fun getUri(): android.net.Uri? = active?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = active?.responseHeaders.orEmpty()
+
+    override fun close() {
+        val source = active
+        active = null
+        source?.close()
+    }
 }
