@@ -23,6 +23,7 @@ internal class SwappableLocalPlayer(
     initial: ExoPlayer,
 ) : ForwardingPlayer(initial) {
     private val trackedListeners = mutableListOf<Player.Listener>()
+    var onBeforeTrackChange: (() -> Unit)? = null
 
     val exoPlayer: ExoPlayer
         get() = wrappedPlayer as ExoPlayer
@@ -38,6 +39,124 @@ internal class SwappableLocalPlayer(
     override fun removeListener(listener: Player.Listener) {
         trackedListeners.removeAll { it === listener }
         super.removeListener(listener)
+    }
+
+    override fun seekTo(
+        mediaItemIndex: Int,
+        positionMs: Long,
+    ) {
+        if (mediaItemIndex != currentMediaItemIndex) onBeforeTrackChange?.invoke()
+        super.seekTo(mediaItemIndex, positionMs)
+    }
+
+    override fun seekToDefaultPosition(mediaItemIndex: Int) {
+        if (mediaItemIndex != currentMediaItemIndex) onBeforeTrackChange?.invoke()
+        super.seekToDefaultPosition(mediaItemIndex)
+    }
+
+    override fun seekToNext() {
+        onBeforeTrackChange?.invoke()
+        super.seekToNext()
+    }
+
+    override fun seekToNextMediaItem() {
+        onBeforeTrackChange?.invoke()
+        super.seekToNextMediaItem()
+    }
+
+    override fun seekToPrevious() {
+        onBeforeTrackChange?.invoke()
+        super.seekToPrevious()
+    }
+
+    override fun seekToPreviousMediaItem() {
+        onBeforeTrackChange?.invoke()
+        super.seekToPreviousMediaItem()
+    }
+
+    override fun setMediaItem(mediaItem: MediaItem) {
+        onBeforeTrackChange?.invoke()
+        super.setMediaItem(mediaItem)
+    }
+
+    override fun setMediaItem(
+        mediaItem: MediaItem,
+        startPositionMs: Long,
+    ) {
+        onBeforeTrackChange?.invoke()
+        super.setMediaItem(mediaItem, startPositionMs)
+    }
+
+    override fun setMediaItem(
+        mediaItem: MediaItem,
+        resetPosition: Boolean,
+    ) {
+        onBeforeTrackChange?.invoke()
+        super.setMediaItem(mediaItem, resetPosition)
+    }
+
+    override fun setMediaItems(mediaItems: List<MediaItem>) {
+        onBeforeTrackChange?.invoke()
+        super.setMediaItems(mediaItems)
+    }
+
+    override fun setMediaItems(
+        mediaItems: List<MediaItem>,
+        resetPosition: Boolean,
+    ) {
+        onBeforeTrackChange?.invoke()
+        super.setMediaItems(mediaItems, resetPosition)
+    }
+
+    override fun setMediaItems(
+        mediaItems: List<MediaItem>,
+        startIndex: Int,
+        startPositionMs: Long,
+    ) {
+        onBeforeTrackChange?.invoke()
+        super.setMediaItems(mediaItems, startIndex, startPositionMs)
+    }
+
+    override fun removeMediaItem(index: Int) {
+        if (index == currentMediaItemIndex) onBeforeTrackChange?.invoke()
+        super.removeMediaItem(index)
+    }
+
+    override fun removeMediaItems(
+        fromIndex: Int,
+        toIndex: Int,
+    ) {
+        val currentIndex = currentMediaItemIndex
+        if (currentIndex in fromIndex until toIndex) onBeforeTrackChange?.invoke()
+        super.removeMediaItems(fromIndex, toIndex)
+    }
+
+    override fun replaceMediaItem(
+        index: Int,
+        mediaItem: MediaItem,
+    ) {
+        if (index == currentMediaItemIndex) onBeforeTrackChange?.invoke()
+        super.replaceMediaItem(index, mediaItem)
+    }
+
+    override fun replaceMediaItems(
+        fromIndex: Int,
+        toIndex: Int,
+        mediaItems: List<MediaItem>,
+    ) {
+        val currentIndex = currentMediaItemIndex
+        if (currentIndex in fromIndex until toIndex) onBeforeTrackChange?.invoke()
+        super.replaceMediaItems(fromIndex, toIndex, mediaItems)
+    }
+
+    override fun clearMediaItems() {
+        onBeforeTrackChange?.invoke()
+        super.clearMediaItems()
+    }
+
+    override fun stop() {
+        onBeforeTrackChange?.invoke()
+        super.stop()
     }
 
     fun swapTo(next: ExoPlayer): Boolean {
