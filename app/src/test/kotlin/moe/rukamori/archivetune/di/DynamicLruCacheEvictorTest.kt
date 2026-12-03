@@ -11,6 +11,7 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
+import kotlinx.coroutines.CancellationException
 import moe.rukamori.archivetune.cache.FakeCache
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -405,5 +406,46 @@ class DynamicLruCacheEvictorTest {
         assertFalse(evictor.protectAdditionalKeyIfPresent("yt-a", "module:a"))
         assertFalse(evictor.protectAdditionalKeyIfPresent("", "module:b"))
         assertFalse(evictor.protectAdditionalKeyIfPresent("yt-a", ""))
+    }
+
+    @Test
+    fun trimCacheToBytes_stopsWhenCancelledAndRethrowsCancellationException() {
+        var cancelled = false
+        val cancelAfterFirstCache =
+            object : FakeCache() {
+                override fun removeResource(key: String) {
+                    super.removeResource(key)
+                    cancelled = true
+                }
+            }
+        cancelAfterFirstCache.putSpan(key = "song-1", position = 0L, length = 200L, lastTouchTimestamp = 1L)
+        cancelAfterFirstCache.putSpan(key = "song-2", position = 0L, length = 200L, lastTouchTimestamp = 2L)
+        cancelAfterFirstCache.putSpan(key = "song-3", position = 0L, length = 200L, lastTouchTimestamp = 3L)
+
+        trimCacheToBytes(
+            cache = cancelAfterFirstCache,
+            limitBytes = 100L,
+            isCancelled = { cancelled },
+        )
+
+        assertEquals(listOf("song-1"), cancelAfterFirstCache.removedResources)
+        assertFalse(cancelAfterFirstCache.getCachedSpans("song-2").isEmpty())
+        assertFalse(cancelAfterFirstCache.getCachedSpans("song-3").isEmpty())
+
+        val throwingCache =
+            object : FakeCache() {
+                override fun removeResource(key: String) {
+                    throw CancellationException("trim cancelled")
+                }
+            }
+        throwingCache.putSpan(key = "song-1", position = 0L, length = 200L, lastTouchTimestamp = 1L)
+
+        var caughtCancellation = false
+        try {
+            trimCacheToBytes(cache = throwingCache, limitBytes = 50L)
+        } catch (_: CancellationException) {
+            caughtCancellation = true
+        }
+        assertTrue(caughtCancellation)
     }
 }

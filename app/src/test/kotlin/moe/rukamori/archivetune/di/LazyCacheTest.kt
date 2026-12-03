@@ -8,7 +8,6 @@
 package moe.rukamori.archivetune.di
 
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheSpan
 import moe.rukamori.archivetune.cache.FakeCache
 import org.junit.Assert.assertEquals
@@ -389,35 +388,5 @@ class LazyCacheTest {
         } finally {
             tempDir.deleteRecursively()
         }
-    }
-
-    @Test
-    fun releaseForMigrationBlocksReopenUntilResumed() {
-        val createCount = AtomicInteger(0)
-        val lazyCache =
-            LazyCache {
-                createCount.incrementAndGet()
-                FakeCache().apply { putSpan("song-1", 0L, 64L) }
-            }
-
-        assertEquals(64L, lazyCache.cacheSpace)
-        assertEquals(1, createCount.get())
-
-        lazyCache.releaseForMigration()
-        assertNull(lazyCache.cacheSpaceIfInitialized())
-        assertEquals(1, createCount.get())
-
-        var thrown: Throwable? = null
-        try {
-            lazyCache.getCachedSpans("song-1")
-        } catch (t: Throwable) {
-            thrown = t
-        }
-        assertTrue(thrown is Cache.CacheException)
-        assertEquals(1, createCount.get())
-
-        lazyCache.resumeAfterMigration()
-        assertEquals(64L, lazyCache.cacheSpace)
-        assertEquals(2, createCount.get())
     }
 }

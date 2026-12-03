@@ -12,6 +12,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
+import kotlinx.coroutines.CancellationException
 import java.util.TreeSet
 
 const val UNLIMITED_PLAYER_CACHE_BYTES = -1L
@@ -246,12 +247,14 @@ internal fun trimCacheToBytes(
     limitBytes: Long,
     protectedKey: String?,
     fallbackTotalBytes: () -> Long = { 0L },
+    isCancelled: () -> Boolean = { false },
 ) {
     trimCacheToBytes(
         cache = cache,
         limitBytes = limitBytes,
         protectedKeys = if (protectedKey.isNullOrEmpty()) emptySet() else setOf(protectedKey),
         fallbackTotalBytes = fallbackTotalBytes,
+        isCancelled = isCancelled,
     )
 }
 
@@ -261,42 +264,74 @@ internal fun trimCacheToBytes(
     limitBytes: Long,
     protectedKeys: Set<String> = emptySet(),
     fallbackTotalBytes: () -> Long = { 0L },
+    isCancelled: () -> Boolean = { false },
 ) {
-    if (limitBytes <= 0L) return
+    if (limitBytes <= 0L || isCancelled()) return
 
     val currentSpace =
-        when (cache) {
-            is LazyCache<*> -> runCatching { cache.cacheSpaceIfInitialized() }.getOrNull() ?: 0L
-            else -> runCatching { cache.cacheSpace }.getOrNull() ?: 0L
+        try {
+            when (cache) {
+                is LazyCache<*> -> cache.cacheSpaceIfInitialized() ?: 0L
+                else -> cache.cacheSpace
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            0L
         }
-    var totalBytes = if (currentSpace > 0L) currentSpace else fallbackTotalBytes()
-    if (totalBytes <= limitBytes) return
+    if (isCancelled()) return
 
-    val candidates =
-        runCatching {
+    var totalBytes = if (currentSpace > 0L) currentSpace else fallbackTotalBytes()
+    if (totalBytes <= limitBytes || isCancelled()) return
+
+    val keys =
+        try {
             cache.keys
-                .asSequence()
-                .filter { key -> !matchesProtectedCacheKey(key, protectedKeys) }
-                .mapNotNull { key ->
-                    runCatching {
-                        val spans = cache.getCachedSpans(key)
-                        if (spans.isEmpty()) return@runCatching null
-                        val oldestTouch = spans.minOf { it.lastTouchTimestamp }
-                        val sizeBytes = spans.sumOf { it.length.coerceAtLeast(0L) }
-                        TrimCandidate(key = key, lastTouchTimestamp = oldestTouch, sizeBytes = sizeBytes)
-                    }.getOrNull()
-                }.sortedWith(compareBy<TrimCandidate> { it.lastTouchTimestamp }.thenBy { it.key })
-                .toList()
-        }.getOrNull().orEmpty()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            return
+        }
+
+    val candidates = mutableListOf<TrimCandidate>()
+    for (key in keys) {
+        if (isCancelled()) return
+        if (matchesProtectedCacheKey(key, protectedKeys)) continue
+        val spans =
+            try {
+                cache.getCachedSpans(key)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                continue
+            }
+        if (spans.isEmpty()) continue
+        val oldestTouch = spans.minOf { it.lastTouchTimestamp }
+        val sizeBytes = spans.sumOf { it.length.coerceAtLeast(0L) }
+        candidates += TrimCandidate(key = key, lastTouchTimestamp = oldestTouch, sizeBytes = sizeBytes)
+    }
+    candidates.sortWith(compareBy<TrimCandidate> { it.lastTouchTimestamp }.thenBy { it.key })
 
     for (candidate in candidates) {
-        if (totalBytes <= limitBytes) break
-        val removed = runCatching { cache.removeResource(candidate.key) }.isSuccess
+        if (isCancelled() || totalBytes <= limitBytes) break
+        val removed =
+            try {
+                cache.removeResource(candidate.key)
+                true
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                false
+            }
         if (!removed) continue
         val remainingForKey =
-            runCatching {
+            try {
                 cache.getCachedSpans(candidate.key).sumOf { it.length.coerceAtLeast(0L) }
-            }.getOrDefault(0L)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                0L
+            }
         val evictedBytes = (candidate.sizeBytes - remainingForKey).coerceAtLeast(0L)
         totalBytes = (totalBytes - evictedBytes).coerceAtLeast(0L)
     }

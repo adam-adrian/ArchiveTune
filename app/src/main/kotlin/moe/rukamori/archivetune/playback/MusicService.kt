@@ -8316,6 +8316,7 @@ class MusicService :
                 limitBytes = limitBytes,
                 protectedKeys = if (::playerCacheEvictor.isInitialized) playerCacheEvictor.protectedKeys else emptySet(),
                 fallbackTotalBytes = { cacheDir.directorySizeBytes() },
+                isCancelled = { !isActive },
             )
         }
     }
