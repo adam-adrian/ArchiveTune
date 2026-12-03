@@ -8049,6 +8049,7 @@ class MusicService :
                 val seekGeneration = ++crossfadeSeekDiscontinuityGeneration
                 seekPlayer
                     .createMessage { _, _ ->
+                        if (isServiceDestroyed) return@createMessage
                         crossfadeOutgoingSawReadyMediaId =
                             resolveCrossfadeOutgoingSawReadyAfterSeekBarrier(
                                 expectedGeneration = seekGeneration,
