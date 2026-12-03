@@ -298,6 +298,10 @@ fun TopPlaylistScreen(
                         EmptyPlaceholder(
                             icon = R.drawable.music_note,
                             text = stringResource(R.string.playlist_is_empty),
+                            modifier =
+                                Modifier
+                                    .fillParentMaxSize()
+                                    .padding(top = systemBarsTopPadding + AppBarHeight),
                         )
                     }
                 } else {
