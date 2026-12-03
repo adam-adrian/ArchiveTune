@@ -463,7 +463,7 @@ class App :
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
-        val cachedSnapshot =
+        val (smartTrimmer, initialMaxImageCacheSizeMb, initialResolved, initialGeneration) =
             synchronized(imageCacheLock) {
                 if (hasCollectedImageCachePrefs) {
                     SnapshotPrefs(
@@ -480,17 +480,6 @@ class App :
                         generation = imageCacheConfigGeneration,
                     )
                 }
-            }
-        val (smartTrimmer, initialMaxImageCacheSizeMb, initialResolved, initialGeneration) =
-            if (cachedSnapshot.resolved) {
-                cachedSnapshot
-            } else {
-                SnapshotPrefs(
-                    smartTrimmer = dataStore[SmartTrimmerKey] ?: false,
-                    maxImageCacheSizeMb = dataStore[MaxImageCacheSizeKey],
-                    resolved = false,
-                    generation = cachedSnapshot.generation,
-                )
             }
         val imageCacheConfig = resolveImageDiskCacheConfig(initialMaxImageCacheSizeMb)
         val cacheDir = StorageLocationRepository.cacheDirectory(this, StorageFolderKind.IMAGE_CACHE)

@@ -775,6 +775,42 @@ class ImageDiskCacheTest {
         assertEquals(10L * mib, delegates[1].maxSize)
     }
 
+    @Test
+    fun sizeMeasuresUnopenedDirectoryWithoutHoldingLock() {
+        val cacheDir = "/virtual/coil".toPath()
+        val mib = 1024L * 1024L
+        val enteredMeasure = CountDownLatch(1)
+        val releaseMeasure = CountDownLatch(1)
+        val cache =
+            LazyToggleableImageDiskCache(
+                directory = cacheDir,
+                initialConfig = resolveImageDiskCacheConfig(128),
+                trimOnFirstInit = false,
+                createDelegate = { limit -> FakeDiskCache(directory = cacheDir, maxSize = limit) },
+                measureUnopenedDirectory = {
+                    enteredMeasure.countDown()
+                    assertTrue(releaseMeasure.await(5, TimeUnit.SECONDS))
+                    42L
+                },
+            )
+
+        val measuredRef = AtomicReference<Long?>()
+        val measureThread = Thread { measuredRef.set(cache.size) }
+        measureThread.start()
+        assertTrue(enteredMeasure.await(5, TimeUnit.SECONDS))
+
+        val maxSizeRef = AtomicReference<Long?>()
+        val readerThread = Thread { maxSizeRef.set(cache.maxSize) }
+        readerThread.start()
+        readerThread.join(2_000)
+        assertFalse("maxSize should not block while unopened directory is being measured", readerThread.isAlive)
+        assertEquals(128L * mib, maxSizeRef.get())
+
+        releaseMeasure.countDown()
+        measureThread.join(5_000)
+        assertEquals(42L, measuredRef.get())
+    }
+
     private class FakeDiskCache(
         override val directory: Path,
         override val maxSize: Long,

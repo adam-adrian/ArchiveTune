@@ -125,6 +125,7 @@ internal class LazyCache<T : Cache>(
     private var currentHolder: CacheHolder<T>? = null
     private var retiringHolder: CacheHolder<T>? = null
     private var releasing = false
+    private var migrationSuspended = false
 
     val isInitialized: Boolean
         get() = lock.withLock { currentHolder != null }
@@ -132,6 +133,7 @@ internal class LazyCache<T : Cache>(
     fun cacheSpaceIfInitialized(): Long? {
         val holder =
             lock.withLock {
+                if (migrationSuspended) return null
                 val existing = currentHolder
                 if (existing == null || existing.retired) return null
                 existing.activeCalls++
@@ -160,6 +162,9 @@ internal class LazyCache<T : Cache>(
             }
             while (releasing || retiringHolder != null) {
                 releaseFinished.awaitUninterruptibly()
+            }
+            if (migrationSuspended) {
+                throw Cache.CacheException("Cache is temporarily unavailable during storage migration")
             }
             val existing = currentHolder
             if (existing != null && !existing.retired) {
@@ -266,9 +271,23 @@ internal class LazyCache<T : Cache>(
         length: Long,
     ): Boolean = withActiveDelegate { it.isCached(key, position, length) }
 
-    override fun release() {
+    override fun release() = releaseInternal(suspendForMigration = false)
+
+    fun releaseForMigration() = releaseInternal(suspendForMigration = true)
+
+    fun resumeAfterMigration() {
+        lock.withLock {
+            migrationSuspended = false
+            releaseFinished.signalAll()
+        }
+    }
+
+    private fun releaseInternal(suspendForMigration: Boolean) {
         val toRelease =
             lock.withLock {
+                if (suspendForMigration) {
+                    migrationSuspended = true
+                }
                 while (releasing || retiringHolder != null) {
                     releaseFinished.awaitUninterruptibly()
                 }

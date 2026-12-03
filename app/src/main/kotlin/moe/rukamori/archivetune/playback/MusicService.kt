@@ -225,6 +225,7 @@ import moe.rukamori.archivetune.db.entities.needsRemoteFetch
 import moe.rukamori.archivetune.di.CacheInvalidationSignal
 import moe.rukamori.archivetune.di.DownloadCache
 import moe.rukamori.archivetune.di.DynamicLruCacheEvictor
+import moe.rukamori.archivetune.di.LazyCache
 import moe.rukamori.archivetune.di.PlayerCache
 import moe.rukamori.archivetune.di.matchesModuleCacheKeyFamily
 import moe.rukamori.archivetune.di.mightHaveCachedData
@@ -4200,6 +4201,7 @@ class MusicService :
 
     private fun notifyCacheInvalidationIfCached(mediaId: String) {
         if (!::cacheInvalidationSignal.isInitialized || !::playerCache.isInitialized) return
+        if ((playerCache as? LazyCache<*>)?.isInitialized == false) return
         val hasCachedSpans = runCatching { playerCache.getCachedSpans(mediaId).isNotEmpty() }.getOrDefault(false)
         if (hasCachedSpans) {
             cacheInvalidationSignal.notifyChanged()

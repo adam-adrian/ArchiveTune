@@ -247,14 +247,24 @@ internal class LazyToggleableImageDiskCache(
 
     override val size: Long
         get() {
+            var shutDown = false
             val leased =
                 lock.withLock {
                     while (shuttingDownRetiring) {
                         retiringFinished.awaitUninterruptibly()
                     }
-                    (currentHolder ?: retiringHolder)?.also { it.activeLeases++ }
-                        ?: return if (isShutDown) 0L else measureUnopenedDirectory()
+                    val holder = currentHolder ?: retiringHolder
+                    if (holder != null) {
+                        holder.activeLeases++
+                        holder
+                    } else {
+                        shutDown = isShutDown
+                        null
+                    }
                 }
+            if (leased == null) {
+                return if (shutDown) 0L else measureUnopenedDirectory()
+            }
             return try {
                 leased.cache.size
             } finally {

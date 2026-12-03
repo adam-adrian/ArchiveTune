@@ -8,6 +8,7 @@
 package moe.rukamori.archivetune.viewmodels
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.datasource.cache.Cache
@@ -31,8 +32,10 @@ import moe.rukamori.archivetune.extensions.coalesceWithinWindow
 import moe.rukamori.archivetune.extensions.filterExplicit
 import moe.rukamori.archivetune.extensions.filterVideo
 import moe.rukamori.archivetune.utils.dataStore
+import timber.log.Timber
 import javax.inject.Inject
 
+@Immutable
 data class CachedSongItem(
     val song: Song,
     val cachedAtMs: Long,
@@ -136,7 +139,13 @@ class CachePlaylistViewModel
 
         fun removeSongFromCache(songId: String) {
             viewModelScope.launch(Dispatchers.IO) {
-                runCatching { playerCache.removeResource(songId) }
+                try {
+                    playerCache.removeResource(songId)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (exception: Exception) {
+                    Timber.w(exception, "Failed to remove cached song %s", songId)
+                }
                 cacheInvalidationSignal.notifyChanged()
             }
         }
