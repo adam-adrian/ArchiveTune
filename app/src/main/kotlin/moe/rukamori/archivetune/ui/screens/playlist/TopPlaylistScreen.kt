@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
@@ -279,6 +280,17 @@ fun TopPlaylistScreen(
                 .fillMaxSize()
                 .background(immersiveColors.backdrop),
     ) {
+        if (songs?.isEmpty() == true) {
+            EmptyPlaceholder(
+                icon = R.drawable.music_note,
+                text = stringResource(R.string.playlist_is_empty),
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .imePadding(),
+            )
+        }
+
         LazyColumn(
             state = lazyListState,
             modifier =
@@ -293,18 +305,7 @@ fun TopPlaylistScreen(
                 ),
         ) {
             if (songs != null) {
-                if (songs!!.isEmpty()) {
-                    item {
-                        EmptyPlaceholder(
-                            icon = R.drawable.music_note,
-                            text = stringResource(R.string.playlist_is_empty),
-                            modifier =
-                                Modifier
-                                    .fillParentMaxSize()
-                                    .padding(top = systemBarsTopPadding + AppBarHeight),
-                        )
-                    }
-                } else {
+                if (songs!!.isNotEmpty()) {
                     if (!isSearching) {
                         item(key = "header") {
                             ImmersiveMediaHeader(

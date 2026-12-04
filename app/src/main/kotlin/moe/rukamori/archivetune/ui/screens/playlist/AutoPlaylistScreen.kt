@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
@@ -315,6 +316,17 @@ fun AutoPlaylistScreen(
                 .fillMaxSize()
                 .background(immersiveColors.backdrop),
     ) {
+        if (songs.isEmpty()) {
+            EmptyPlaceholder(
+                icon = R.drawable.music_note,
+                text = stringResource(R.string.playlist_is_empty),
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .imePadding(),
+            )
+        }
+
         LazyColumn(
             state = lazyListState,
             modifier =
@@ -331,21 +343,7 @@ fun AutoPlaylistScreen(
                             .calculateBottomPadding(),
                 ),
         ) {
-            if (songs.isEmpty()) {
-                item(
-                    key = "empty",
-                    contentType = CONTENT_TYPE_EMPTY,
-                ) {
-                    EmptyPlaceholder(
-                        icon = R.drawable.music_note,
-                        text = stringResource(R.string.playlist_is_empty),
-                        modifier =
-                            Modifier
-                                .fillParentMaxSize()
-                                .padding(top = systemBarsTopPadding + AppBarHeight),
-                    )
-                }
-            } else {
+            if (songs.isNotEmpty()) {
                 if (!isSearching) {
                     // Hero Header Item
                     item(
@@ -737,7 +735,6 @@ fun AutoPlaylistScreen(
     }
 }
 
-private const val CONTENT_TYPE_EMPTY = "empty"
 private const val CONTENT_TYPE_HEADER = "header"
 private const val CONTENT_TYPE_SONG = "song"
 private const val MediaDetailMetadataSeparator = "  •  "

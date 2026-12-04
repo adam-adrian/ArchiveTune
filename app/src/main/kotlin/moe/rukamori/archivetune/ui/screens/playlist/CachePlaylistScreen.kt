@@ -217,6 +217,14 @@ fun CachePlaylistScreen(
                 .fillMaxSize()
                 .background(immersiveColors.backdrop),
     ) {
+        if (filteredSongs.isEmpty() && !isSearching) {
+            EmptyPlaceholder(
+                icon = R.drawable.music_note,
+                text = stringResource(R.string.playlist_is_empty),
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
         LazyColumn(
             state = lazyListState,
             modifier =
@@ -230,19 +238,6 @@ fun CachePlaylistScreen(
                     bottom = LocalPlayerAwareWindowInsets.current.asPaddingValues().calculateBottomPadding(),
                 ),
         ) {
-            if (filteredSongs.isEmpty() && !isSearching) {
-                item {
-                    EmptyPlaceholder(
-                        icon = R.drawable.music_note,
-                        text = stringResource(R.string.playlist_is_empty),
-                        modifier =
-                            Modifier
-                                .fillParentMaxSize()
-                                .padding(top = systemBarsTopPadding + AppBarHeight),
-                    )
-                }
-            }
-
             if (filteredSongs.isEmpty() && isSearching) {
                 item {
                     EmptyPlaceholder(
