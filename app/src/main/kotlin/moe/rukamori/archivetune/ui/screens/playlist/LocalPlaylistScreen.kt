@@ -587,6 +587,10 @@ fun LocalPlaylistScreen(
                         EmptyPlaceholder(
                             icon = R.drawable.music_note,
                             text = stringResource(R.string.playlist_is_empty),
+                            modifier =
+                                Modifier.padding(
+                                    top = if (isSearching) 0.dp else systemBarsTopPadding + AppBarHeight,
+                                ),
                         )
                     }
                 } else {
